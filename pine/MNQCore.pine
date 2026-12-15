@@ -1,5 +1,5 @@
 //@version=6
-// @description MNQ core detection library, shared by the indicator and the (later) strategy. Phase 2: HTF bias engine. Structure + trend score per HTF, combined bias, alignment, bias label, setup trend tag, premium/discount. All values come from CONFIRMED higher-timeframe bars only. The bias is information only: it never gates a setup.
+// @description MNQ core detection library, shared by the indicator and the (later) strategy. Phase 2: HTF bias engine. Phase 3: liquidity pools, equal highs/lows, sweep classification, RVOL baseline. Structure + trend score per HTF, combined bias, alignment, bias label, setup trend tag, premium/discount. All values come from CONFIRMED higher-timeframe bars only. The bias is information only: it never gates a setup.
 library("MNQCore", overlay = true)
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -11,8 +11,17 @@ library("MNQCore", overlay = true)
 //  Alignment dir           : +1 bullish · -1 bearish · 0 none (Weak/Conflicting)
 //  Trend tag               : +1 With-trend · 0 Neutral · -1 Countertrend
 //
-//  ROADMAP HOOKS: Phase 3 adds liquidity functions, Phase 4 adds order flow
-//  behind a provider tier (A = footprint, later; B = 1-second intrabar
+//  Pool kind (higher = more significant):
+//     1 1M swing · 2 5M swing · 3 Equal highs/lows · 4 Opening range
+//     5 Asia · 6 London · 7 Prior NY · 8 Prior day · 9 Prior week
+//  Pool side               : +1 high pool (buy-side liquidity; its sweep is bearish)
+//                            -1 low pool (sell-side liquidity; its sweep is bullish)
+//  Sweep class             :  0 Pending · 1 Valid sweep · 2 Unconfirmed sweep
+//                             3 Failed breakout · 4 Breakout continuation
+//                             5 Potential absorption (volume estimate)
+//  Event dir               : +1 long (lows swept) · -1 short (highs swept)
+//
+//  ROADMAP HOOKS: Phase 4 adds order flow behind a provider tier (A = footprint, later; B = 1-second intrabar
 //  estimate; C = bar estimate). Every Phase 4 output will be labelled
 //  "estimated". Nothing in this file calls request.footprint.
 // ═══════════════════════════════════════════════════════════════════════════
@@ -291,6 +300,544 @@ export trendTagText(int tag) =>
 export pdZoneText(float p, float eqBand) =>
     string s = na(p) ? "n/a" : p > 1 ? "Above range" : p < 0 ? "Below range" : p > 0.5 + eqBand ? "Premium" : p < 0.5 - eqBand ? "Discount" : "Equilibrium"
     s
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  PHASE 3: LIQUIDITY ENGINE
+//  Pools, equal highs/lows, sweep state machine, RVOL baseline, session ranges.
+//  The indicator calls these on CONFIRMED 1m bars only.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// @type A resting-liquidity level.
+// @field level Price of the pool.
+// @field side +1 high pool, -1 low pool.
+// @field kind Pool kind (1..9, see codes at the top).
+// @field originTime Time the level was formed (used for drawing).
+// @field createdBar 1m bar_index at which the pool became active. It can only be swept on later bars.
+// @field refreshBar Last bar the pool was created or merged (age for expiry).
+// @field count Number of swings merged into an equal-highs/lows pool.
+// @field lastAbsBar Last bar a potential-absorption event used this pool.
+export type Pool
+    float level
+    int   side
+    int   kind
+    int   originTime
+    int   createdBar
+    int   refreshBar
+    int   count      = 1
+    int   lastAbsBar = na
+
+// @type One sweep / breakout / absorption event and the evidence behind its class.
+// @field id Unique ID, e.g. BULL-261215-0947-PDL.
+// @field side Side of the pool(s) taken: +1 highs, -1 lows.
+// @field dir Implied direction: +1 long (lows swept), -1 short (highs swept).
+// @field level Level of the primary (most significant) pool.
+// @field kind Kind of the primary pool.
+// @field pools Names of every pool in the event, primary first.
+// @field nPools Number of pools in the event.
+// @field startBar Bar of the first penetration.
+// @field startTime Time of the first penetration.
+// @field atrRef 1m ATR of the bar before the penetration.
+// @field minPen Minimum penetration used: max(ticks, x*ATR).
+// @field maxDepth Maximum sweep depth allowed: x*ATR.
+// @field extreme Furthest price reached beyond the level.
+// @field extremeBar Bar of the extreme.
+// @field extremeTime Time of the extreme.
+// @field wickPct Rejection wick share of the extreme bar's range.
+// @field rvolMax Highest RVOL across the event's bars.
+// @field reclaimBar Bar of the reclaim close (na if none).
+// @field reclaimAge Bars from the first penetration to the reclaim close.
+// @field reclaimHalfOk Reclaim bar closed in the favourable half (upper half for a bullish sweep).
+// @field cls Class (0..5).
+// @field resolvedBar Bar the class was decided (always a confirmed bar).
+// @field resolvedTime Time the class was decided.
+// @field trendTag Trend tag versus the HTF bias at resolution (+1/0/-1). Information only.
+// @field reason Checklist explaining why the event got its class.
+export type SweepEvent
+    string id
+    int    side
+    int    dir
+    float  level
+    int    kind
+    string pools
+    int    nPools        = 1
+    int    startBar
+    int    startTime
+    float  atrRef
+    float  minPen
+    float  maxDepth
+    float  extreme
+    int    extremeBar
+    int    extremeTime
+    float  wickPct       = 0.0
+    float  rvolMax
+    int    reclaimBar
+    int    reclaimAge
+    bool   reclaimHalfOk = false
+    int    cls           = 0
+    int    resolvedBar
+    int    resolvedTime
+    int    trendTag      = 0
+    string reason        = ""
+
+// @type Running high/low of a time window (Asia, London, NY, opening range).
+// @field hi Window high.
+// @field lo Window low.
+// @field hiTime Time of the window high.
+// @field loTime Time of the window low.
+// @field inSess The previous bar was inside the window.
+// @field complete The window started after the engine was ready (full window seen).
+export type SessionRange
+    float hi
+    float lo
+    int   hiTime
+    int   loTime
+    bool  inSess   = false
+    bool  complete = false
+
+// @type Same minute-of-day volume history for RVOL.
+// @field vols Ring buffer: minute-of-day * depth + slot.
+// @field cnt Samples stored per minute-of-day.
+// @field depth Sessions kept per minute (20).
+export type RvolBase
+    array<float> vols
+    array<int>   cnt
+    int          depth
+
+// ─── HTF feeds (use only inside request.security with lookahead_on) ─────────
+
+// @function Swing feed for a higher timeframe (5M). Every element is [1]-offset: use with lookahead_on.
+// @param L Pivot length.
+// @returns [pivotHigh, pivotLow, pivotBarTime, closeTime] of the last CLOSED bar. Pivots are na when none confirmed on that bar.
+export swingFeed(simple int L) =>
+    float ph = ta.pivothigh(high, L, L)
+    float pl = ta.pivotlow(low, L, L)
+    int   pt = time[L]
+    [ph[1], pl[1], pt[1], time_close[1]]
+
+// @function Previous bar range for D / W requests. Every element is [1]-offset: use with lookahead_on.
+// @returns [high, low, openTime, closeTime] of the last CLOSED bar.
+export prevBarRange() =>
+    [high[1], low[1], time[1], time_close[1]]
+
+// ─── Text ───────────────────────────────────────────────────────────────────
+
+// @function Pool name.
+// @param kind Pool kind.
+// @param side Pool side.
+// @param count Swings merged (equal highs/lows).
+// @returns Name such as PDH, Asia L, EQH x3.
+export poolName(int kind, int side, int count) =>
+    string hl = side == 1 ? "H" : "L"
+    string s = switch kind
+        9 => side == 1 ? "PWH" : "PWL"
+        8 => side == 1 ? "PDH" : "PDL"
+        7 => "NY " + hl
+        6 => "London " + hl
+        5 => "Asia " + hl
+        4 => "OR " + hl
+        3 => (side == 1 ? "EQH x" : "EQL x") + str.tostring(count)
+        2 => "5M S" + hl
+        => "1M S" + hl
+    s
+
+// @function Sweep class text.
+// @param cls Class code.
+// @returns Text.
+export sweepClassText(int cls) =>
+    string s = switch cls
+        1 => "Valid sweep"
+        2 => "Unconfirmed sweep"
+        3 => "Failed breakout"
+        4 => "Breakout continuation"
+        5 => "Potential absorption (volume estimate)"
+        => "Pending"
+    s
+
+// @function Short sweep class text for chart labels.
+// @param cls Class code.
+// @returns Short text.
+export sweepClassShort(int cls) =>
+    string s = switch cls
+        1 => "✓ Sweep"
+        2 => "? Unconfirmed"
+        3 => "✗ Failed BO"
+        4 => "→ BO cont."
+        5 => "◆ Absorption?"
+        => "… pending"
+    s
+
+fmtPt(float x) => na(x) ? "n/a" : str.tostring(x, "0.00")
+ck(bool ok) => ok ? "✓ " : "✗ "
+
+// ─── Pools ──────────────────────────────────────────────────────────────────
+
+// @function New pool.
+// @param level Price.
+// @param side +1 / -1.
+// @param kind Kind.
+// @param originTime Formation time.
+// @param bi Current bar_index.
+// @returns Pool.
+export newPool(float level, int side, int kind, int originTime, int bi) =>
+    Pool.new(level, side, kind, originTime, bi, bi)
+
+// @function Adds a session / HTF pool and replaces the previous pool of the same kind. Skipped if this bar already closed beyond the level.
+// @param pools Pool array of that side.
+// @param level Price.
+// @param side +1 / -1.
+// @param kind Kind (4..9).
+// @param originTime Formation time.
+// @param bi Current bar_index.
+// @param c Current close.
+// @returns true if added.
+export addLevelPool(array<Pool> pools, float level, int side, int kind, int originTime, int bi, float c) =>
+    bool added = false
+    if not na(level)
+        if pools.size() > 0
+            for i = pools.size() - 1 to 0
+                if pools.get(i).kind == kind
+                    pools.remove(i)
+        bool beyond = side == 1 ? c > level : c < level
+        if not beyond
+            pools.push(newPool(level, side, kind, originTime, bi))
+            added := true
+    added
+
+// @function Adds a 1M/5M swing pool. A swing within eqTol of an existing swing/EQ pool merges into an equal-highs/lows pool. The same swing seen on 1M and 5M (formed within 5 minutes) is not counted twice.
+// @param pools Pool array of that side.
+// @param level Swing price.
+// @param side +1 / -1.
+// @param kind 1 (1M) or 2 (5M).
+// @param originTime Swing bar time.
+// @param bi Current bar_index.
+// @param c Current close.
+// @param eqTol Equal-level tolerance: max(ticks, x*ATR).
+// @param maxSwing Max plain swing pools kept on this side.
+// @returns 0 skipped, 1 new pool, 2 merged into equal highs/lows, 3 same swing (deduplicated).
+export addSwingPool(array<Pool> pools, float level, int side, int kind, int originTime, int bi, float c, float eqTol, int maxSwing) =>
+    int result = 0
+    bool notBeyond = side == 1 ? c <= level : c >= level
+    if not na(level) and notBeyond
+        int hit = -1
+        if pools.size() > 0
+            for i = 0 to pools.size() - 1
+                Pool q = pools.get(i)
+                if q.kind <= 3 and math.abs(q.level - level) <= eqTol
+                    hit := i
+                    break
+        if hit >= 0
+            Pool p = pools.get(hit)
+            if math.abs(p.originTime - originTime) < 300000
+                p.kind  := math.max(p.kind, kind)
+                p.level := side == 1 ? math.max(p.level, level) : math.min(p.level, level)
+                result  := 3
+            else
+                p.level      := side == 1 ? math.max(p.level, level) : math.min(p.level, level)
+                p.count      += 1
+                p.kind       := 3
+                p.originTime := math.min(p.originTime, originTime)
+                p.refreshBar := bi
+                result       := 2
+        else
+            pools.push(newPool(level, side, kind, originTime, bi))
+            result := 1
+            int nSw = 0
+            int oldest = -1
+            for i = 0 to pools.size() - 1
+                Pool q = pools.get(i)
+                if q.kind <= 2
+                    nSw += 1
+                    if oldest < 0 or q.refreshBar < pools.get(oldest).refreshBar
+                        oldest := i
+            if nSw > maxSwing and oldest >= 0
+                pools.remove(oldest)
+    result
+
+// @function Removes swing / EQ pools older than their max age.
+// @param pools Pool array.
+// @param bi Current bar_index.
+// @param maxAge1 Max age in 1m bars for 1M swing pools.
+// @param maxAge5 Max age in 1m bars for 5M swing and EQ pools.
+// @returns Pools left.
+export prunePools(array<Pool> pools, int bi, int maxAge1, int maxAge5) =>
+    if pools.size() > 0
+        for i = pools.size() - 1 to 0
+            Pool p = pools.get(i)
+            int lim = p.kind == 1 ? maxAge1 : p.kind <= 3 ? maxAge5 : na
+            if not na(lim) and bi - p.refreshBar > lim
+                pools.remove(i)
+    pools.size()
+
+// @function Nearest pools to a price.
+// @param pools Pool array.
+// @param px Price.
+// @param n How many.
+// @param inclSwings Include plain 1M/5M swing pools.
+// @returns Up to n pools, nearest first.
+export nearest(array<Pool> pools, float px, int n, bool inclSwings) =>
+    array<float> d    = array.new<float>()
+    array<Pool>  cand = array.new<Pool>()
+    for p in pools
+        if inclSwings or p.kind >= 3
+            cand.push(p)
+            d.push(math.abs(p.level - px))
+    array<Pool> out = array.new<Pool>()
+    if cand.size() > 0 and n > 0
+        array<int> idx = array.sort_indices(d, order.ascending)
+        for i = 0 to math.min(n, cand.size()) - 1
+            out.push(cand.get(idx.get(i)))
+    out
+
+// ─── Sweeps ─────────────────────────────────────────────────────────────────
+
+pickPrimary(array<Pool> hits) =>
+    int best = 0
+    if hits.size() > 1
+        for i = 1 to hits.size() - 1
+            Pool p = hits.get(i)
+            Pool b = hits.get(best)
+            bool moreExtreme = p.side == 1 ? p.level > b.level : p.level < b.level
+            if p.kind > b.kind or (p.kind == b.kind and moreExtreme)
+                best := i
+    best
+
+joinNames(array<Pool> hits, int primary) =>
+    Pool pr = hits.get(primary)
+    string s = poolName(pr.kind, pr.side, pr.count)
+    for i = 0 to hits.size() - 1
+        if i != primary
+            Pool p = hits.get(i)
+            s := s + " + " + poolName(p.kind, p.side, p.count)
+    s
+
+makeId(string prefix, int t, int kind, int side, int count) =>
+    prefix + "-" + str.format_time(t, "yyMMdd-HHmm", "America/New_York") + "-" + str.replace_all(poolName(kind, side, count), " ", "")
+
+// @function Takes (removes) every pool penetrated by this bar: high > level + minPen (highs) or low < level - minPen (lows). Only pools created on earlier bars.
+// @param pools Pool array.
+// @param h Bar high.
+// @param l Bar low.
+// @param minPen Minimum penetration in price.
+// @param bi Current bar_index.
+// @returns The penetrated pools (removed from the array: their liquidity is taken).
+export takePenetrated(array<Pool> pools, float h, float l, float minPen, int bi) =>
+    array<Pool> hits = array.new<Pool>()
+    if pools.size() > 0
+        for i = pools.size() - 1 to 0
+            Pool p = pools.get(i)
+            bool pen = p.createdBar < bi and (p.side == 1 ? h > p.level + minPen : l < p.level - minPen)
+            if pen
+                hits.push(p)
+                pools.remove(i)
+    hits
+
+// @function Starts a pending sweep event from pools penetrated on the same bar. The most significant pool is primary.
+// @param hits Penetrated pools (same side).
+// @param side +1 / -1.
+// @param bi Current bar_index.
+// @param t Current bar time.
+// @param atrRef 1m ATR of the previous bar.
+// @param minPen Minimum penetration used.
+// @param depthAtr Max depth in ATR (1.0).
+// @returns Pending SweepEvent.
+export startSweep(array<Pool> hits, int side, int bi, int t, float atrRef, float minPen, float depthAtr) =>
+    int  k  = pickPrimary(hits)
+    Pool pr = hits.get(k)
+    SweepEvent.new(id = makeId(side == -1 ? "BULL" : "BEAR", t, pr.kind, side, pr.count), side = side, dir = -side, level = pr.level, kind = pr.kind, pools = joinNames(hits, k), nPools = hits.size(), startBar = bi, startTime = t, atrRef = atrRef, minPen = minPen, maxDepth = depthAtr * atrRef)
+
+// @function Adds pools penetrated later to a pending event on the same side. A more significant pool becomes the primary level.
+// @param e Pending event.
+// @param hits Newly penetrated pools.
+// @returns Pools in the event.
+export attachPools(SweepEvent e, array<Pool> hits) =>
+    for p in hits
+        string nm = poolName(p.kind, p.side, p.count)
+        if p.kind > e.kind
+            e.pools := nm + " + " + e.pools
+            e.level := p.level
+            e.kind  := p.kind
+        else
+            e.pools := e.pools + " + " + nm
+        e.nPools += 1
+    e.nPools
+
+// @function Checklist that explains an event's class.
+// @param e Event.
+// @param depth Max penetration beyond the level.
+// @param reclaimBars Reclaim window (3).
+// @param failBars Failed-breakout window (10).
+// @param wickMin Min rejection wick share (0.40).
+// @param minRvol Min RVOL for a valid sweep (1.0).
+// @returns Multi-line text.
+export sweepReason(SweepEvent e, float depth, int reclaimBars, int failBars, float wickMin, float minRvol) =>
+    string head = sweepClassText(e.cls) + " · " + e.pools + " @ " + fmtPt(e.level)
+    bool   rvOk = minRvol <= 0 or na(e.rvolMax) or e.rvolMax >= minRvol
+    string rv   = na(e.rvolMax) ? "RVOL n/a (baseline still building, not used)" : "RVOL " + fmtPt(e.rvolMax) + " (min " + fmtPt(minRvol) + ")"
+    string body = ""
+    if e.cls == 4
+        body := "✗ no reclaim close within " + str.tostring(failBars) + " bars\n· depth so far " + fmtPt(depth) + " pt (sweep limit " + fmtPt(e.maxDepth) + ")\n· " + rv
+    else
+        bool rejOk = e.wickPct >= wickMin or e.reclaimHalfOk
+        string half = e.side == 1 ? "lower" : "upper"
+        body := ck(true) + "penetration " + fmtPt(depth) + " > " + fmtPt(e.minPen) + " pt\n" + ck(depth <= e.maxDepth) + "depth " + fmtPt(depth) + " ≤ " + fmtPt(e.maxDepth) + " pt (ATR " + fmtPt(e.atrRef) + ")\n" + ck(e.reclaimAge <= reclaimBars) + "reclaim close after " + str.tostring(e.reclaimAge) + " bar(s), limit " + str.tostring(reclaimBars) + (e.cls == 3 ? " (failed-breakout window " + str.tostring(failBars) + ")" : "") + "\n" + ck(rejOk) + "wick " + str.tostring(e.wickPct * 100, "0") + "% (min " + str.tostring(wickMin * 100, "0") + "%) or reclaim bar closed in " + half + " half: " + (e.reclaimHalfOk ? "yes" : "no") + "\n" + ck(rvOk) + rv
+    head + "\n" + body
+
+// @function Advances a pending event by one CONFIRMED bar and decides its class when possible.
+// Valid: reclaim close within reclaimBars, depth ≤ maxDepth, rejection (wick or close half) and RVOL ok.
+// Unconfirmed: reclaim within reclaimBars and depth ok, but rejection or RVOL fails.
+// Failed breakout: reclaim later than reclaimBars (or deeper than maxDepth) but within failBars.
+// Breakout continuation: no reclaim within failBars.
+// @param e Pending event.
+// @param o Bar open.
+// @param h Bar high.
+// @param l Bar low.
+// @param c Bar close.
+// @param bi Bar index.
+// @param t Bar time.
+// @param rvol RVOL of this bar (na allowed).
+// @param reclaimBars Reclaim window (3).
+// @param failBars Failed-breakout window (10).
+// @param wickMin Min wick share (0.40).
+// @param minRvol Min RVOL for valid (1.0; 0 disables).
+// @returns true if the event was resolved on this bar.
+export updateSweep(SweepEvent e, float o, float h, float l, float c, int bi, int t, float rvol, int reclaimBars, int failBars, float wickMin, float minRvol) =>
+    bool done = false
+    if e.cls == 0
+        bool newExt = na(e.extreme) or (e.side == 1 ? h > e.extreme : l < e.extreme)
+        if newExt
+            float rng  = h - l
+            float wick = e.side == 1 ? h - math.max(o, c) : math.min(o, c) - l
+            e.extreme     := e.side == 1 ? h : l
+            e.extremeBar  := bi
+            e.extremeTime := t
+            e.wickPct     := rng > 0 ? wick / rng : 0.0
+        if not na(rvol)
+            e.rvolMax := na(e.rvolMax) ? rvol : math.max(e.rvolMax, rvol)
+        int   age     = bi - e.startBar
+        float depth   = e.side == 1 ? e.extreme - e.level : e.level - e.extreme
+        bool  reclaim = e.side == 1 ? c < e.level : c > e.level
+        if reclaim
+            float mid = (h + l) / 2
+            e.reclaimBar    := bi
+            e.reclaimAge    := age
+            e.reclaimHalfOk := e.side == 1 ? c <= mid : c >= mid
+            bool depthOk = depth <= e.maxDepth
+            bool timeOk  = age <= reclaimBars
+            bool rejOk   = e.wickPct >= wickMin or e.reclaimHalfOk
+            bool rvOk    = minRvol <= 0 or na(e.rvolMax) or e.rvolMax >= minRvol
+            e.cls := depthOk and timeOk ? (rejOk and rvOk ? 1 : 2) : 3
+            done  := true
+        else if age >= failBars
+            e.cls := 4
+            done  := true
+        if done
+            e.resolvedBar  := bi
+            e.resolvedTime := t
+            e.reason       := sweepReason(e, depth, reclaimBars, failBars, wickMin, minRvol)
+    done
+
+// @function Pools that held under heavy volume this bar: price reached the pool (within eqTol) without penetrating by minPen, RVOL ≥ absRvol, and the bar closed back on the pool's side. Pools are NOT removed.
+// @param pools Pool array.
+// @param h Bar high.
+// @param l Bar low.
+// @param c Bar close.
+// @param eqTol Reach tolerance.
+// @param minPen Minimum penetration.
+// @param rvol RVOL of this bar.
+// @param absRvol Min RVOL (1.5).
+// @param cooldown Bars before the same pool can flag again.
+// @param inclSwings Include plain 1M/5M swing pools.
+// @param bi Current bar_index.
+// @returns Pools flagged on this bar.
+export takeAbsorption(array<Pool> pools, float h, float l, float c, float eqTol, float minPen, float rvol, float absRvol, int cooldown, bool inclSwings, int bi) =>
+    array<Pool> hits = array.new<Pool>()
+    if not na(rvol) and rvol >= absRvol and pools.size() > 0
+        for p in pools
+            bool eligible = p.createdBar < bi and (inclSwings or p.kind >= 3) and (na(p.lastAbsBar) or bi - p.lastAbsBar > cooldown)
+            if eligible
+                bool reached  = p.side == 1 ? h >= p.level - eqTol and h <= p.level + minPen : l <= p.level + eqTol and l >= p.level - minPen
+                bool heldBack = p.side == 1 ? c < p.level : c > p.level
+                if reached and heldBack
+                    p.lastAbsBar := bi
+                    hits.push(p)
+    hits
+
+// @function Builds a resolved potential-absorption event (volume-based estimate, no bid/ask data).
+// @param hits Pools flagged by takeAbsorption (same side).
+// @param side +1 / -1.
+// @param h Bar high.
+// @param l Bar low.
+// @param bi Bar index.
+// @param t Bar time.
+// @param atrRef 1m ATR of the previous bar.
+// @param rvol RVOL of this bar.
+// @param absRvol Min RVOL used.
+// @returns SweepEvent with cls = 5.
+export absorptionEvent(array<Pool> hits, int side, float h, float l, int bi, int t, float atrRef, float rvol, float absRvol) =>
+    int    k     = pickPrimary(hits)
+    Pool   pr    = hits.get(k)
+    string names = joinNames(hits, k)
+    string why   = "Potential absorption (volume estimate) · " + names + " @ " + fmtPt(pr.level) + "\n✓ price reached the pool, no penetration\n✓ RVOL " + fmtPt(rvol) + " ≥ " + fmtPt(absRvol) + "\n✓ closed back " + (side == 1 ? "below" : "above") + " the level\nBased on volume only: no bid/ask data. The pool stays active."
+    SweepEvent.new(id = makeId("ABS", t, pr.kind, side, pr.count), side = side, dir = -side, level = pr.level, kind = pr.kind, pools = names, nPools = hits.size(), startBar = bi, startTime = t, atrRef = atrRef, extreme = side == 1 ? h : l, extremeBar = bi, extremeTime = t, rvolMax = rvol, cls = 5, resolvedBar = bi, resolvedTime = t, reason = why)
+
+// ─── Session ranges ─────────────────────────────────────────────────────────
+
+// @function Updates a time-window range on a confirmed bar.
+// @param s SessionRange.
+// @param inNow This bar is inside the window.
+// @param h Bar high.
+// @param l Bar low.
+// @param t Bar time.
+// @param ready Engine ready (a window that started before that is partial and is not used).
+// @returns true on the first bar after a COMPLETE window ended (its hi/lo are final).
+export sessionUpdate(SessionRange s, bool inNow, float h, float l, int t, bool ready) =>
+    bool ended = false
+    if inNow and not s.inSess
+        s.inSess   := true
+        s.complete := ready
+        s.hi       := h
+        s.lo       := l
+        s.hiTime   := t
+        s.loTime   := t
+    else if inNow
+        if h > s.hi
+            s.hi     := h
+            s.hiTime := t
+        if l < s.lo
+            s.lo     := l
+            s.loTime := t
+    else if s.inSess
+        s.inSess := false
+        ended    := s.complete
+    ended
+
+// ─── RVOL ───────────────────────────────────────────────────────────────────
+
+// @function New same-minute-of-day RVOL baseline.
+// @param depth Sessions kept per minute (20).
+// @returns RvolBase.
+export newRvolBase(int depth) =>
+    RvolBase.new(array.new<float>(1440 * depth, na), array.new<int>(1440, 0), depth)
+
+// @function RVOL = this bar's volume / median volume of the same minute-of-day over the previous sessions. The median is taken BEFORE this bar is stored (no lookahead). Call once per confirmed bar.
+// @param rb RvolBase.
+// @param mod Minute of day (0..1439) in exchange-display time.
+// @param vol This bar's volume.
+// @param minSamples Min previous sessions needed, else RVOL is na.
+// @returns [rvol, samplesUsed]
+export rvolStep(RvolBase rb, int mod, float vol, int minSamples) =>
+    int   k   = rb.cnt.get(mod)
+    int   m   = math.min(k, rb.depth)
+    float med = na
+    if m >= minSamples and m > 0
+        array<float> tmp = array.new<float>()
+        for i = 0 to m - 1
+            tmp.push(rb.vols.get(mod * rb.depth + i))
+        med := tmp.median()
+    rb.vols.set(mod * rb.depth + (k % rb.depth), vol)
+    rb.cnt.set(mod, k + 1)
+    float rv = not na(med) and med > 0 ? vol / med : na
+    [rv, m]
 
 // Library preview output (not used by importers).
 plot(close, "Library preview", display = display.none)
