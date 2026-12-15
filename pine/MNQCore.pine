@@ -1,0 +1,296 @@
+//@version=6
+// @description MNQ core detection library, shared by the indicator and the (later) strategy. Phase 2: HTF bias engine. Structure + trend score per HTF, combined bias, alignment, bias label, setup trend tag, premium/discount. All values come from CONFIRMED higher-timeframe bars only. The bias is information only: it never gates a setup.
+library("MNQCore", overlay = true)
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  INTEGER CODES (libraries cannot export variables, so they are listed here)
+//  Per-TF class / setup dir : +1 bullish (long) ·  0 neutral · -1 bearish (short)
+//  Bias label              : +2 Strong Bullish · +1 Bullish · 0 Neutral
+//                            -1 Bearish · -2 Strong Bearish
+//  Alignment code          :  3 Full · 2 Partial · 1 Weak · 0 Conflicting
+//  Alignment dir           : +1 bullish · -1 bearish · 0 none (Weak/Conflicting)
+//  Trend tag               : +1 With-trend · 0 Neutral · -1 Countertrend
+//
+//  ROADMAP HOOKS: Phase 3 adds liquidity functions, Phase 4 adds order flow
+//  behind a provider tier (A = footprint, later; B = 1-second intrabar
+//  estimate; C = bar estimate). Every Phase 4 output will be labelled
+//  "estimated". Nothing in this file calls request.footprint.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// @type Snapshot of one HTF bias engine, taken from the LAST CONFIRMED HTF bar.
+// @field bias b_k = (wS*s_k + wT*t_k) / (wS + wT), in [-1, +1]. na during warm-up.
+// @field sScore Structure score s_k: S_k, halved if stale, 0 if contradicted.
+// @field tScore Trend score t_k = clip((EMAfast - EMAslow) / (mult*ATR), -1, 1).
+// @field state Structure state S_k: +1 after BOS up, -1 after BOS down, 0 before the first BOS.
+// @field bosEvt BOS on that HTF bar: +1 up, -1 down, 0 none.
+// @field bosLevel Swing level broken on that bar (na if no BOS).
+// @field bosFromTime Open time of the HTF swing bar that was broken (na if no BOS).
+// @field barsSinceBos HTF bars since the last BOS (0 = the BOS was on that bar). na if none yet.
+// @field lastBosDisp Last BOS bar had body >= dispMult*ATR. Kept for later scoring; does not change the bias.
+// @field lastBosChoch Last BOS was a CHoCH (BOS against the state before it).
+// @field stale Last BOS is older than M HTF bars (s_k halved).
+// @field contra The latest swing contradicts the state (s_k = 0).
+// @field swingHigh Last confirmed swing high on that HTF.
+// @field swingLow Last confirmed swing low on that HTF.
+// @field openTime Open time (UNIX ms) of the HTF bar the values come from.
+// @field closeTime Close time (UNIX ms) of the HTF bar the values come from.
+export type HtfState
+    float bias
+    float sScore
+    float tScore
+    int   state
+    int   bosEvt
+    float bosLevel
+    int   bosFromTime
+    int   barsSinceBos
+    bool  lastBosDisp
+    bool  lastBosChoch
+    bool  stale
+    bool  contra
+    float swingHigh
+    float swingLow
+    int   openTime
+    int   closeTime
+
+// @function HTF structure + trend engine. Use it ONLY as the expression of request.security(sym, tf, htfEngine(...), lookahead = barmerge.lookahead_on). Every returned element is offset by [1] inside the function, which equals the expr[1] + lookahead_on pattern: the tuple only ever shows the last CLOSED HTF bar, so it cannot repaint or look ahead.
+// @param pivotLen Swing pivot length L (left = right = L) on the HTF series.
+// @param staleBars M: s_k is halved when the last BOS is older than M HTF bars.
+// @param emaFastLen Fast EMA length (20).
+// @param emaSlowLen Slow EMA length (50).
+// @param atrLen ATR length (14).
+// @param trendAtrMult ATR multiple that normalises the EMA spread (1.0).
+// @param dispMult BOS displacement threshold: body >= dispMult*ATR (1.2).
+// @param wStruct Weight of the structure score (0.7).
+// @param wTrend Weight of the trend score (0.3).
+// @param contraAfterBos true: only a swing formed AFTER the last BOS can contradict the state. false: any last-two-swings comparison counts.
+// @returns [bias, sScore, tScore, state, bosEvt, bosLevel, bosFromTime, barsSinceBos, lastBosDisp, lastBosChoch, stale, contra, swingHigh, swingLow, openTime, closeTime], all from the previous (closed) HTF bar.
+export htfEngine(simple int pivotLen, simple int staleBars, simple int emaFastLen, simple int emaSlowLen, simple int atrLen, float trendAtrMult, float dispMult, float wStruct, float wTrend, bool contraAfterBos) =>
+    // Series functions run on every HTF bar, never inside a conditional.
+    float emaF = ta.ema(close, emaFastLen)
+    float emaS = ta.ema(close, emaSlowLen)
+    float atr  = ta.atr(atrLen)
+    float ph   = ta.pivothigh(high, pivotLen, pivotLen)
+    float pl   = ta.pivotlow(low, pivotLen, pivotLen)
+
+    // Swing memory
+    var float lastSH     = na
+    var float prevSH     = na
+    var int   lastSHBar  = na
+    var int   lastSHTime = na
+    var bool  shBroken   = true
+    var float lastSL     = na
+    var float prevSL     = na
+    var int   lastSLBar  = na
+    var int   lastSLTime = na
+    var bool  slBroken   = true
+
+    // Structure memory
+    var int  state        = 0
+    var int  lastBosBar   = na
+    var bool lastBosDisp  = false
+    var bool lastBosChoch = false
+
+    // 1) BOS: this bar's close against swing levels known BEFORE this bar.
+    //    Each swing can be broken once; a new swing re-arms the level.
+    bool bigBody = math.abs(close - open) >= dispMult * atr
+    bool upBreak = not shBroken and not na(lastSH) and close > lastSH
+    bool dnBreak = not slBroken and not na(lastSL) and close < lastSL
+    if upBreak and dnBreak
+        // Only possible when the last swing low sits above the last swing high.
+        // The candle direction decides; both levels are used up.
+        upBreak  := close >= open
+        dnBreak  := not upBreak
+        shBroken := true
+        slBroken := true
+
+    int   bosEvt      = 0
+    float bosLevel    = na
+    int   bosFromTime = na
+    if upBreak
+        bosEvt       := 1
+        bosLevel     := lastSH
+        bosFromTime  := lastSHTime
+        lastBosChoch := state == -1
+        state        := 1
+        shBroken     := true
+        lastBosBar   := bar_index
+        lastBosDisp  := bigBody
+    else if dnBreak
+        bosEvt       := -1
+        bosLevel     := lastSL
+        bosFromTime  := lastSLTime
+        lastBosChoch := state == 1
+        state        := -1
+        slBroken     := true
+        lastBosBar   := bar_index
+        lastBosDisp  := bigBody
+
+    // 2) Register swings confirmed on this bar (the pivot bar is pivotLen bars back).
+    if not na(ph)
+        prevSH     := lastSH
+        lastSH     := ph
+        lastSHBar  := bar_index - pivotLen
+        lastSHTime := time[pivotLen]
+        shBroken   := false
+    if not na(pl)
+        prevSL     := lastSL
+        lastSL     := pl
+        lastSLBar  := bar_index - pivotLen
+        lastSLTime := time[pivotLen]
+        slBroken   := false
+
+    // 3) Scores
+    int   barsSince = na(lastBosBar) ? na : bar_index - lastBosBar
+    bool  stale     = state != 0 and barsSince > staleBars
+    bool  contraLL  = state == 1 and not na(prevSL) and lastSL < prevSL and (not contraAfterBos or lastSLBar > lastBosBar)
+    bool  contraHH  = state == -1 and not na(prevSH) and lastSH > prevSH and (not contraAfterBos or lastSHBar > lastBosBar)
+    bool  contra    = contraLL or contraHH
+    float s         = contra ? 0.0 : stale ? 0.5 * state : 1.0 * state
+    float t         = math.max(-1.0, math.min(1.0, (emaF - emaS) / (trendAtrMult * atr)))
+    float wSum      = wStruct + wTrend
+    float b         = wSum > 0 ? (wStruct * s + wTrend * t) / wSum : na
+
+    // 4) Return the CLOSED bar only (the [1] of the expr[1] + lookahead_on pattern).
+    [b[1], s[1], t[1], state[1], bosEvt[1], bosLevel[1], bosFromTime[1], barsSince[1], lastBosDisp[1], lastBosChoch[1], stale[1], contra[1], lastSH[1], lastSL[1], time[1], time_close[1]]
+
+// @function Puts one timeframe bias into a class.
+// @param b Timeframe bias b_k.
+// @param thr Threshold (0.25).
+// @returns +1 bullish (b >= thr), -1 bearish (b <= -thr), else 0. na gives 0.
+export classify(float b, float thr) =>
+    int c = na(b) ? 0 : b >= thr ? 1 : b <= -thr ? -1 : 0
+    c
+
+// @function Combined bias B = weighted mean of the three timeframe biases (weights are normalised to sum 1).
+// @param b4 4H bias.
+// @param b1 1H bias.
+// @param b30 30M bias.
+// @param w4 4H weight (0.40).
+// @param w1 1H weight (0.35).
+// @param w30 30M weight (0.25).
+// @returns B in [-1, +1], or na while any input is warming up.
+export combine(float b4, float b1, float b30, float w4, float w1, float w30) =>
+    float wSum = w4 + w1 + w30
+    float B = wSum > 0 ? (w4 * b4 + w1 * b1 + w30 * b30) / wSum : na
+    B
+
+// @function Alignment of the three timeframe classes.
+// @param c4 4H class.
+// @param c1 1H class.
+// @param c30 30M class.
+// @returns [code, dir]. Code 0 Conflicting (at least one opposes), 3 Full (all three agree), 2 Partial (two agree, third neutral), 1 Weak (no two agree). dir +1/-1 for Full/Partial, else 0.
+export alignment(int c4, int c1, int c30) =>
+    int nBull = (c4 == 1 ? 1 : 0) + (c1 == 1 ? 1 : 0) + (c30 == 1 ? 1 : 0)
+    int nBear = (c4 == -1 ? 1 : 0) + (c1 == -1 ? 1 : 0) + (c30 == -1 ? 1 : 0)
+    int code = 1
+    int dir  = 0
+    if nBull > 0 and nBear > 0
+        code := 0
+    else if nBull == 3 or nBear == 3
+        code := 3
+        dir  := nBull == 3 ? 1 : -1
+    else if nBull == 2 or nBear == 2
+        code := 2
+        dir  := nBull == 2 ? 1 : -1
+    [code, dir]
+
+// @function Combined bias label.
+// @param B Combined bias.
+// @param alignCode Alignment code from alignment().
+// @param alignDir Alignment dir from alignment().
+// @param c30 30M class.
+// @param thr Bullish/bearish threshold (0.25).
+// @param strongThr Strong threshold (0.60).
+// @returns +2 Strong Bullish, +1 Bullish, 0 Neutral, -1 Bearish, -2 Strong Bearish.
+export biasLabel(float B, int alignCode, int alignDir, int c30, float thr, float strongThr) =>
+    int lbl = 0
+    if na(B)
+        lbl := 0
+    else if alignCode == 3 and alignDir == 1 and B >= strongThr
+        lbl := 2
+    else if alignCode == 3 and alignDir == -1 and B <= -strongThr
+        lbl := -2
+    else if (alignCode == 3 or alignCode == 2) and alignDir == 1 and B >= thr and c30 != -1
+        lbl := 1
+    else if (alignCode == 3 or alignCode == 2) and alignDir == -1 and B <= -thr and c30 != 1
+        lbl := -1
+    lbl
+
+// @function The full combined bias in one call (used by the indicator and the strategy).
+// @param h4 4H state.
+// @param h1 1H state.
+// @param h30 30M state.
+// @param w4 4H weight.
+// @param w1 1H weight.
+// @param w30 30M weight.
+// @param thr Threshold (0.25).
+// @param strongThr Strong threshold (0.60).
+// @returns [B, label, alignCode, alignDir, c4, c1, c30]
+export combinedBias(HtfState h4, HtfState h1, HtfState h30, float w4, float w1, float w30, float thr, float strongThr) =>
+    int   c4  = classify(h4.bias, thr)
+    int   c1  = classify(h1.bias, thr)
+    int   c30 = classify(h30.bias, thr)
+    float B   = combine(h4.bias, h1.bias, h30.bias, w4, w1, w30)
+    [al, dir] = alignment(c4, c1, c30)
+    int   lbl = biasLabel(B, al, dir, c30, thr, strongThr)
+    [B, lbl, al, dir, c4, c1, c30]
+
+// @function Trend tag of a setup compared with the combined bias label (for later phases). Information only, never a gate.
+// @param setupDir +1 long, -1 short.
+// @param biasLbl Combined bias label (-2..+2).
+// @returns +1 With-trend, 0 Neutral, -1 Countertrend.
+export trendTag(int setupDir, int biasLbl) =>
+    int tag = biasLbl == 0 or setupDir == 0 ? 0 : (biasLbl > 0) == (setupDir > 0) ? 1 : -1
+    tag
+
+// @function Premium/discount position inside a dealing range. Display only.
+// @param px Price.
+// @param rangeHigh Range high.
+// @param rangeLow Range low.
+// @returns p = (px - low) / (high - low). Below 0 or above 1 means outside the range. na if the range is invalid.
+export premiumDiscount(float px, float rangeHigh, float rangeLow) =>
+    float p = not na(rangeHigh) and not na(rangeLow) and rangeHigh > rangeLow ? (px - rangeLow) / (rangeHigh - rangeLow) : na
+    p
+
+// ─── Text helpers ───────────────────────────────────────────────────────────
+
+// @function Text for a bias label code.
+// @param lbl -2..+2
+// @returns Label text.
+export biasLabelText(int lbl) =>
+    string s = lbl == 2 ? "Strong Bullish" : lbl == 1 ? "Bullish" : lbl == -1 ? "Bearish" : lbl == -2 ? "Strong Bearish" : "Neutral"
+    s
+
+// @function Text for a per-timeframe class.
+// @param c +1 / 0 / -1
+// @returns Class text.
+export classText(int c) =>
+    string s = c == 1 ? "Bullish" : c == -1 ? "Bearish" : "Neutral"
+    s
+
+// @function Text for an alignment result.
+// @param code Alignment code.
+// @param dir Alignment dir.
+// @returns Alignment text.
+export alignmentText(int code, int dir) =>
+    string d = dir == 1 ? " bullish" : dir == -1 ? " bearish" : ""
+    string s = code == 3 ? "Full" + d : code == 2 ? "Partial" + d : code == 0 ? "Conflicting" : "Weak"
+    s
+
+// @function Text for a trend tag.
+// @param tag +1 / 0 / -1
+// @returns Tag text.
+export trendTagText(int tag) =>
+    string s = tag == 1 ? "With-trend" : tag == -1 ? "Countertrend" : "Neutral"
+    s
+
+// @function Premium/discount zone text. Display only.
+// @param p Value from premiumDiscount().
+// @param eqBand Half-width of the equilibrium band around 0.5 (0.05).
+// @returns Zone text.
+export pdZoneText(float p, float eqBand) =>
+    string s = na(p) ? "n/a" : p > 1 ? "Above range" : p < 0 ? "Below range" : p > 0.5 + eqBand ? "Premium" : p < 0.5 - eqBand ? "Discount" : "Equilibrium"
+    s
+
+// Library preview output (not used by importers).
+plot(close, "Library preview", display = display.none)

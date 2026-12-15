@@ -1,0 +1,232 @@
+//@version=6
+indicator("MNQ HTF Bias Engine · Phase 2", shorttitle = "MNQ Bias P2", overlay = true, max_lines_count = 300, max_labels_count = 300)
+
+// ▼▼▼ Replace YOUR_USERNAME with your TradingView username, and 1 with the version you published. ▼▼▼
+import YOUR_USERNAME/MNQCore/1 as core
+
+// ═══════════════════════════════ INPUTS ═══════════════════════════════════
+string G_GUARD = "Chart guard"
+bool   allowOtherSymbol = input.bool(false, "Allow a non-MNQ symbol (testing only)", group = G_GUARD)
+
+string G_STR = "Structure (each HTF)"
+int    pivotLen    = input.int(3, "Swing pivot length L", minval = 1, maxval = 10, group = G_STR)
+int    staleBars   = input.int(20, "Stale BOS after M HTF bars (s halved)", minval = 1, group = G_STR)
+bool   contraAfter = input.bool(true, "Contradiction only from swings after the last BOS", group = G_STR, tooltip = "On: s = 0 only if a swing formed AFTER the last BOS contradicts the state (a lower low while bullish, a higher high while bearish). Off: the last two swings are compared even if they came before the BOS, so every fresh CHoCH starts at s = 0 until a new swing confirms it.")
+float  dispMult    = input.float(1.2, "BOS displacement: body >= x * ATR", minval = 0.1, step = 0.1, group = G_STR, tooltip = "Recorded for later scoring only. It does not change the bias.")
+
+string G_TR = "Trend (each HTF)"
+int    emaFastLen   = input.int(20, "Fast EMA", minval = 1, group = G_TR)
+int    emaSlowLen   = input.int(50, "Slow EMA", minval = 2, group = G_TR)
+int    atrLen       = input.int(14, "ATR length", minval = 1, group = G_TR)
+float  trendAtrMult = input.float(1.0, "Trend normaliser: x * ATR", minval = 0.1, step = 0.1, group = G_TR)
+
+string G_B = "Bias weights & thresholds"
+float  wStruct   = input.float(0.70, "b_k: structure weight", minval = 0.0, step = 0.05, group = G_B)
+float  wTrend    = input.float(0.30, "b_k: trend weight", minval = 0.0, step = 0.05, group = G_B)
+float  w4        = input.float(0.40, "B: 4H weight", minval = 0.0, step = 0.05, group = G_B)
+float  w1        = input.float(0.35, "B: 1H weight", minval = 0.0, step = 0.05, group = G_B)
+float  w30       = input.float(0.25, "B: 30M weight", minval = 0.0, step = 0.05, group = G_B, tooltip = "Both weight sets are normalised to sum 1. The defaults already do.")
+float  thr       = input.float(0.25, "Bullish / bearish threshold", minval = 0.0, maxval = 1.0, step = 0.05, group = G_B)
+float  strongThr = input.float(0.60, "Strong threshold", minval = 0.0, maxval = 1.0, step = 0.05, group = G_B)
+
+string G_PD = "Premium / discount (display only)"
+float  eqBand    = input.float(0.05, "Equilibrium band ± around 50%", minval = 0.0, maxval = 0.5, step = 0.01, group = G_PD)
+bool   showRange = input.bool(false, "Plot the 30M dealing range", group = G_PD)
+
+string G_D = "Display"
+bool   showTable  = input.bool(true, "Show dashboard", group = G_D)
+string tablePosIn = input.string("Top right", "Dashboard position", options = ["Top right", "Top left", "Bottom right", "Bottom left", "Middle right"], group = G_D)
+string tz         = input.string("America/New_York", "Display timezone", group = G_D)
+string markerMode = input.string("4H + 1H", "HTF BOS / CHoCH markers", options = ["None", "4H", "4H + 1H", "All"], group = G_D)
+color  bullCol    = input.color(#26a69a, "Bullish", group = G_D, inline = "c")
+color  bearCol    = input.color(#ef5350, "Bearish", group = G_D, inline = "c")
+color  neuCol     = input.color(#9598a1, "Neutral", group = G_D, inline = "c")
+
+string G_X = "Exit test"
+string bndTf      = input.string("Off", "Show HTF bar boundaries", options = ["Off", "4H", "1H", "30M"], group = G_X)
+bool   logUpdates = input.bool(false, "Log every HTF update to Pine Logs", group = G_X)
+
+// ═══════════════════════════════ CHART GUARD ══════════════════════════════
+if timeframe.period != "1"
+    runtime.error("MNQ HTF Bias needs a 1-minute chart. This chart is " + timeframe.period + ". Switch to 1m MNQ1!.")
+if not allowOtherSymbol and syminfo.root != "MNQ"
+    runtime.error("MNQ HTF Bias needs MNQ1! (this chart is " + syminfo.tickerid + "). For testing only, turn on 'Allow a non-MNQ symbol'.")
+
+// ═══════════════════════════════ HTF REQUESTS ═════════════════════════════
+// One request.security per HTF (3 in total). core.htfEngine returns every value
+// as x[1], with lookahead_on: the expr[1] + lookahead_on pattern. Only CLOSED
+// HTF bars are ever used.
+getHtf(simple string tf) =>
+    [b, s, t, st, ev, lv, ft, bs, ld, lc, sk, ct, sh, sw, ot, cl] = request.security(syminfo.tickerid, tf, core.htfEngine(pivotLen, staleBars, emaFastLen, emaSlowLen, atrLen, trendAtrMult, dispMult, wStruct, wTrend, contraAfter), lookahead = barmerge.lookahead_on)
+    core.HtfState.new(b, s, t, st, ev, lv, ft, bs, ld, lc, sk, ct, sh, sw, ot, cl)
+
+h4  = getHtf("240")
+h1  = getHtf("60")
+h30 = getHtf("30")
+
+// ═══════════════════════════════ COMBINED BIAS ════════════════════════════
+[B, biasLbl, alCode, alDir, c4, c1, c30] = core.combinedBias(h4, h1, h30, w4, w1, w30, thr, strongThr)
+int   tagLong  = core.trendTag(1, biasLbl)
+int   tagShort = core.trendTag(-1, biasLbl)
+float pd       = core.premiumDiscount(close, h30.swingHigh, h30.swingLow)
+
+// ═══════════════════════════════ UPDATE DETECTION & SELF-CHECKS ═══════════
+int   tc4  = h4.closeTime
+int   tc1  = h1.closeTime
+int   tc30 = h30.closeTime
+float bv4  = h4.bias
+float bv1  = h1.bias
+float bv30 = h30.bias
+int   sv4  = h4.state
+int   sv1  = h1.state
+int   sv30 = h30.state
+
+// true on the first 1m bar that can see a newly closed HTF bar
+bool new4  = not na(tc4)  and (na(tc4[1])  or tc4  != tc4[1])
+bool new1  = not na(tc1)  and (na(tc1[1])  or tc1  != tc1[1])
+bool new30 = not na(tc30) and (na(tc30[1]) or tc30 != tc30[1])
+
+// Lookahead check: a 1m bar must never show an HTF bar that closes after the 1m bar opens.
+laHit(int tc) => not na(tc) and time < tc ? 1 : 0
+// Stability check: values may only change when the source HTF bar changes.
+ibHit(bool isNew, int tc, float bNow, float bPrev, int sNow, int sPrev) => not isNew and not na(tc) and (nz(bNow, 9.0) != nz(bPrev, 9.0) or nz(sNow, 9) != nz(sPrev, 9)) ? 1 : 0
+
+var int laViol = 0
+var int ibViol = 0
+laViol += laHit(tc4) + laHit(tc1) + laHit(tc30)
+ibViol += ibHit(new4, tc4, bv4, bv4[1], sv4, sv4[1]) + ibHit(new1, tc1, bv1, bv1[1], sv1, sv1[1]) + ibHit(new30, tc30, bv30, bv30[1], sv30, sv30[1])
+
+// ═══════════════════════════════ FORMAT HELPERS ═══════════════════════════
+fmtS(float x) => na(x) ? "n/a" : (x >= 0 ? "+" : "") + str.tostring(x, "0.00")
+fmtT(int t) => na(t) ? "n/a" : str.format_time(t, "MM-dd HH:mm", tz)
+arrowOf(int c) => c > 0 ? "▲" : c < 0 ? "▼" : "–"
+dirCol(int c) => c > 0 ? bullCol : c < 0 ? bearCol : neuCol
+
+structText(core.HtfState h) =>
+    string arrow = h.state == 1 ? "▲ " : h.state == -1 ? "▼ " : "– "
+    string kind  = na(h.barsSinceBos) ? "no BOS yet" : (h.lastBosChoch ? "CHoCH " : "BOS ") + str.tostring(h.barsSinceBos) + "b ago"
+    string flags = (h.lastBosDisp ? " ⚡" : "") + (h.stale ? " · stale" : "") + (h.contra ? " · contra" : "")
+    arrow + kind + flags
+
+biasTip(core.HtfState h) =>
+    "s = " + fmtS(h.sScore) + " (structure)\nt = " + fmtS(h.tScore) + " (trend)\nb = (" + str.tostring(wStruct) + "·s + " + str.tostring(wTrend) + "·t) / " + str.tostring(wStruct + wTrend) + "\nswing H " + str.tostring(h.swingHigh, format.mintick) + " · swing L " + str.tostring(h.swingLow, format.mintick) + "\n⚡ = last BOS had displacement (body ≥ " + str.tostring(dispMult) + "·ATR)"
+
+// ═══════════════════════════════ HTF BOS / CHoCH MARKERS ══════════════════
+drawBos(core.HtfState h, string name) =>
+    if h.bosEvt != 0 and not na(h.bosLevel) and not na(h.bosFromTime)
+        bool   up   = h.bosEvt == 1
+        color  c    = up ? bullCol : bearCol
+        string kind = h.lastBosChoch ? "CHoCH" : "BOS"
+        line.new(h.bosFromTime, h.bosLevel, time, h.bosLevel, xloc = xloc.bar_time, color = color.new(c, 20), style = h.lastBosChoch ? line.style_dashed : line.style_solid, width = 1)
+        label.new(time, h.bosLevel, name + " " + kind + (up ? " ▲" : " ▼") + (h.lastBosDisp ? " ⚡" : ""), xloc = xloc.bar_time, style = up ? label.style_label_down : label.style_label_up, color = color(na), textcolor = c, size = size.small, tooltip = name + " " + kind + " at " + str.tostring(h.bosLevel, format.mintick) + "\nHTF bar closed " + fmtT(h.closeTime) + "\nDrawn on the first 1m bar after that close (no lookahead).")
+
+bool mk4  = markerMode != "None"
+bool mk1  = markerMode == "4H + 1H" or markerMode == "All"
+bool mk30 = markerMode == "All"
+if barstate.isconfirmed
+    if mk4 and new4
+        drawBos(h4, "4H")
+    if mk1 and new1
+        drawBos(h1, "1H")
+    if mk30 and new30
+        drawBos(h30, "30M")
+
+// ═══════════════════════════════ EXIT-TEST TOOLS ══════════════════════════
+logUpdate(core.HtfState h, string name) =>
+    string ny  = str.format_time(h.openTime, "EEE MM-dd HH:mm", "America/New_York") + " → " + str.format_time(h.closeTime, "HH:mm", "America/New_York") + " NY"
+    string ct  = str.format_time(h.openTime, "HH:mm", "America/Chicago") + " → " + str.format_time(h.closeTime, "HH:mm", "America/Chicago") + " CT"
+    string use = str.format_time(time, "EEE HH:mm", "America/New_York") + " NY"
+    string ok  = time >= h.closeTime ? "OK" : "LOOKAHEAD!"
+    log.info("[{0}] closed bar {1} ({2}) | first used on 1m bar opening {3} [{4}] | b={5} s={6} t={7} S={8} BOS={9}", name, ny, ct, use, ok, fmtS(h.bias), fmtS(h.sScore), fmtS(h.tScore), str.tostring(h.state), str.tostring(h.bosEvt))
+
+if logUpdates and barstate.isconfirmed
+    if new4
+        logUpdate(h4, "4H")
+    if new1
+        logUpdate(h1, "1H")
+    if new30
+        logUpdate(h30, "30M")
+    if laHit(tc4) + laHit(tc1) + laHit(tc30) > 0
+        log.error("Lookahead violation on 1m bar " + str.format_time(time, "yyyy-MM-dd HH:mm", "America/New_York") + " NY")
+
+if bndTf != "Off" and barstate.isconfirmed
+    hb = bndTf == "4H" ? h4 : bndTf == "1H" ? h1 : h30
+    bool nb = bndTf == "4H" ? new4 : bndTf == "1H" ? new1 : new30
+    if nb
+        string txt = bndTf + " bar closed\n" + str.format_time(hb.openTime, "EEE HH:mm", "America/New_York") + "–" + str.format_time(hb.closeTime, "HH:mm", "America/New_York") + " NY\n" + str.format_time(hb.openTime, "HH:mm", "America/Chicago") + "–" + str.format_time(hb.closeTime, "HH:mm", "America/Chicago") + " CT\nused from " + str.format_time(time, "HH:mm", "America/New_York") + " NY"
+        line.new(time, low, time, high, xloc = xloc.bar_time, extend = extend.both, color = color.new(color.orange, 40), style = line.style_dotted)
+        label.new(time, high, txt, xloc = xloc.bar_time, yloc = yloc.abovebar, style = label.style_label_down, color = color.new(color.orange, 15), textcolor = color.black, size = size.small)
+
+// ═══════════════════════════════ DATA WINDOW (for Bar Replay) ═════════════
+plot(h4.bias,  "b 4H",  display = display.data_window)
+plot(h1.bias,  "b 1H",  display = display.data_window)
+plot(h30.bias, "b 30M", display = display.data_window)
+plot(B,        "B combined", display = display.data_window)
+plot(biasLbl,  "Bias label (-2..+2)", display = display.data_window)
+plot(alCode,   "Alignment (3 Full, 2 Partial, 1 Weak, 0 Conflicting)", display = display.data_window)
+plot(h4.state, "S 4H", display = display.data_window)
+plot(h1.state, "S 1H", display = display.data_window)
+plot(h30.state, "S 30M", display = display.data_window)
+plot(showRange ? h30.swingHigh : na, "30M range high", color = color.new(neuCol, 40), style = plot.style_stepline)
+plot(showRange ? h30.swingLow  : na, "30M range low",  color = color.new(neuCol, 40), style = plot.style_stepline)
+
+// ═══════════════════════════════ DASHBOARD ════════════════════════════════
+tablePos = switch tablePosIn
+    "Top left"     => position.top_left
+    "Bottom right" => position.bottom_right
+    "Bottom left"  => position.bottom_left
+    "Middle right" => position.middle_right
+    => position.top_right
+
+var table T = showTable ? table.new(tablePos, 5, 11, bgcolor = color.new(#131722, 5), border_color = color.new(#2a2e39, 0), border_width = 1, frame_color = color.new(#434651, 0), frame_width = 1) : na
+
+cell(int c, int r, string txt, color tc = color.white, color bg = na, string tip = "", string ha = text.align_left) =>
+    table.cell(T, c, r, txt, text_color = tc, bgcolor = bg, text_size = size.small, text_halign = ha, tooltip = tip)
+
+tfRow(int r, string name, core.HtfState h, int cls) =>
+    color c = dirCol(cls)
+    cell(0, r, name, color.white)
+    cell(1, r, fmtS(h.bias), c, color.new(c, 85), biasTip(h), text.align_right)
+    cell(2, r, na(h.bias) ? "warming up" : core.classText(cls), c)
+    cell(3, r, structText(h), dirCol(h.state))
+    cell(4, r, fmtT(h.closeTime), color.new(color.white, 25), na, "Open " + fmtT(h.openTime) + " → close " + fmtT(h.closeTime) + " (" + tz + ")")
+
+if not na(T) and barstate.isfirst
+    for r = 0 to 10
+        for c = 0 to 4
+            table.cell(T, c, r, "")
+    table.merge_cells(T, 0, 0, 4, 0)    // title
+    table.merge_cells(T, 2, 5, 4, 5)    // combined label
+    table.merge_cells(T, 1, 6, 4, 6)    // alignment
+    table.merge_cells(T, 1, 7, 4, 7)    // setup tags
+    table.merge_cells(T, 2, 8, 4, 8)    // premium / discount
+    table.merge_cells(T, 1, 9, 4, 9)    // checks
+    table.merge_cells(T, 0, 10, 4, 10)  // footer
+
+if not na(T) and barstate.islast
+    string warn = syminfo.root != "MNQ" ? "  ⚠ not MNQ" : ""
+    cell(0, 0, "MNQ HTF BIAS · Phase 2" + warn, color.white, color.new(#2962ff, 60), "", text.align_center)
+    color hc = color.new(color.white, 45)
+    cell(0, 1, "TF", hc)
+    cell(1, 1, "b", hc, na, "", text.align_right)
+    cell(2, 1, "Bias", hc)
+    cell(3, 1, "Structure", hc)
+    cell(4, 1, "HTF bar closed", hc)
+    tfRow(2, "4H",  h4,  c4)
+    tfRow(3, "1H",  h1,  c1)
+    tfRow(4, "30M", h30, c30)
+    color lc = dirCol(biasLbl)
+    cell(0, 5, "Combined", color.white)
+    cell(1, 5, fmtS(B), lc, color.new(lc, 80), "B = " + str.tostring(w4) + "·b4H + " + str.tostring(w1) + "·b1H + " + str.tostring(w30) + "·b30M (normalised)", text.align_right)
+    cell(2, 5, na(B) ? "warming up" : core.biasLabelText(biasLbl), lc, color.new(lc, 80))
+    cell(0, 6, "Alignment", color.white)
+    cell(1, 6, core.alignmentText(alCode, alDir) + "   (4H " + arrowOf(c4) + " · 1H " + arrowOf(c1) + " · 30M " + arrowOf(c30) + ")", dirCol(alDir))
+    cell(0, 7, "Setup tag", color.white)
+    cell(1, 7, "Long → " + core.trendTagText(tagLong) + "   ·   Short → " + core.trendTagText(tagShort), color.new(color.white, 15), na, "Information only. Longs and shorts can trigger in any bias. Alignment adds score points only for with-trend setups (Phase 6).")
+    cell(0, 8, "Prem/Disc", color.white)
+    cell(1, 8, na(pd) ? "n/a" : str.tostring(pd * 100, "0") + "%", pd > 0.5 + eqBand ? bearCol : pd < 0.5 - eqBand ? bullCol : neuCol, na, "", text.align_right)
+    cell(2, 8, core.pdZoneText(pd, eqBand) + " · 30M range " + str.tostring(h30.swingLow, format.mintick) + " – " + str.tostring(h30.swingHigh, format.mintick), color.new(color.white, 25), na, "p = (close − last 30M swing low) / (last 30M swing high − last 30M swing low). Display only.")
+    bool okAll = laViol == 0 and ibViol == 0
+    cell(0, 9, "Checks", color.white)
+    cell(1, 9, "No-lookahead: " + (laViol == 0 ? "OK" : str.tostring(laViol) + " ✗") + "   ·   Intrabar changes: " + (ibViol == 0 ? "OK" : str.tostring(ibViol) + " ✗"), okAll ? bullCol : bearCol, na, "No-lookahead: counts 1m bars that opened before the close of the HTF bar they show. Intrabar changes: counts value changes while the source HTF bar stayed the same. Both must stay 0.")
+    cell(0, 10, "Bias is information, not a filter · times in " + tz, color.new(color.white, 50), na, "", text.align_center)
