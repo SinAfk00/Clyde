@@ -13,7 +13,7 @@ Pine Editor. If you see a red error there, send the exact text and line number.
 | Rule | Status | Where / how |
 |---|---|---|
 | Pine v6 | ✅ | `//@version=6` in every file |
-| 1m MNQ only, error elsewhere | ✅ | `runtime.error` if `timeframe.period != "1"` or `syminfo.root != "MNQ"` (testing override input) |
+| 1m MNQ only, error elsewhere | ✅ (signals) | `runtime.error` on seconds/tick charts, on any non-MNQ symbol (testing override input), and on any chart other than 1m when view-only mode is off. Above 1m the indicator shows bias + levels only (section 6): sweeps, setups, signals and alerts run only on 1m. The strategy is always 1m-only. |
 | HTF only via `request.security(sym, tf, expr[1], lookahead_on)` | ✅ | `htfEngine`, `swingFeed`, `prevBarRange` return every element `[1]`-offset. All requests use `lookahead_on`, none use `lookahead_off`. Self-check counts any HTF value seen before that bar's close time (should stay 0). |
 | Signals / alerts on confirmed bars only | ✅ | All engines run inside `if barstate.isconfirmed`. Every `alert()` uses `alert.freq_once_per_bar_close`. |
 | One entry per FVG | ✅ | A setup arms one FVG (stage 2) → signal (stage 3) or rejection (−1). A resolved setup is never re-armed. Catch-up replay can never enter. |
@@ -55,7 +55,8 @@ Pine Editor. If you see a red error there, send the exact text and line number.
 
 | What you see | Cause | Fix |
 |---|---|---|
-| Red `!` with "needs a 1-minute chart" | Chart is not on 1m (the phone app often opens on 5m or 1D) | Tap the timeframe and choose **1m** |
+| Red `!` with "needs a 1-minute chart" | Chart is on seconds/ticks, or view-only mode is off (always the case in the **strategy**) | Choose **1m** |
+| Orange "VIEW ONLY" dashboard, no signals | Chart is above 1m: view-only mode (section 6) | Normal. Switch to **1m** for sweeps, setups and signals |
 | Red `!` with "needs MNQ1!" | Another symbol | Search **MNQ1!** (CME) |
 | Script titled "Library preview" with a flat line | The **library** (MNQCore) was added to the chart | Remove it. Add **MNQ Engine** or **MNQ Strategy** instead. |
 | Error mentioning `YOUR_USERNAME/MNQCore` or "Could not find library" | The import version of the indicator was pasted | Use the **SingleFile** versions (copy page buttons). They need no library. |
@@ -64,7 +65,47 @@ Pine Editor. If you see a red error there, send the exact text and line number.
 | Any other red compile error | Unknown until seen | Send the exact message and line number (screenshot is fine) |
 | Can't find the Pine Editor on the phone | TradingView does not offer it in the phone app | Paste once from a computer or tablet. After saving, the script is under Indicators → **Personal** on the phone. |
 
-## 5. Next work (optional)
+## 6. View-only mode (charts above 1m)
+
+Setting: **Chart guard → Above 1m: view-only mode** (on by default in the indicator, always off in the strategy).
+
+**Shown on a higher chart**
+- The HTF bias, from the same library engine and the same `expr[1]` + `lookahead_on` requests.
+- The liquidity levels: PDH/PDL, PWH/PWL, Asia, London, prior NY and the opening range.
+- The same no-lookahead and intrabar self-checks.
+
+**Not shown:** sweeps, setups, the order-flow estimate, RVOL, signals and alerts. Their rules are written in 1m bars ("reclaim within 3 bars", "FVG expires after 60 bars", RVOL by minute of day). On a 15m chart those numbers would mean something else, so they are switched off, not rescaled.
+
+**Honesty rules**
+- **A higher timeframe below the chart timeframe is never shown.**
+  - Its bias is left out (n/a), and the remaining weights are re-normalised.
+  - It is requested on the chart's own timeframe and then masked, so no lower-timeframe data is evaluated.
+  - Alignment is judged over the higher timeframes that remain. One timeframe alone is never "Strong".
+- **A session level is built only when the chart's bars open exactly on the session's start and end.** CME bars are aligned to the 18:00 New York open. Otherwise the level is listed as n/a; it is never estimated.
+- **Premium/discount uses the lowest higher timeframe the chart can show:** 30M on charts up to 30m, then 1H, then 4H.
+- **A level is removed once a closed chart bar trades through it** by more than the min penetration. It is not classified: there is no valid/failed label off 1m.
+
+What each chart timeframe can show:
+
+| Chart | HTF bias from | Levels built |
+|---|---|---|
+| 1m | 4H · 1H · 30M | all, plus 1M/5M swings, EQH/EQL, sweeps, signals |
+| 2m | 4H · 1H · 30M | all except OR |
+| 3m, 5m, 15m | 4H · 1H · 30M | all |
+| 30m | 4H · 1H · 30M | all except OR |
+| 45m | 4H · 1H | PDH/PDL, PWH/PWL |
+| 1H | 4H · 1H | Asia, London, PDH/PDL, PWH/PWL |
+| 2H | 4H | Asia, London, PDH/PDL, PWH/PWL |
+| 3H | 4H | PDH/PDL, PWH/PWL |
+| 4H | 4H | Asia, PDH/PDL, PWH/PWL |
+| 1D | none (n/a above 4H) | PDH/PDL, PWH/PWL |
+
+**Optimisation**
+- The 1m path is unchanged. On a 1m chart all three higher timeframes are available, so the same `combinedBias` call is used.
+- Above 1m, the large 1m-only buffers are never allocated: the RVOL ring (1440 × sessions) and the impact baseline.
+- The sweep, setup and flow state machines are skipped entirely.
+
+## 7. Next work (optional)
 
 - A footprint module can be added later behind `barDelta()` if a higher plan adds it.
 - Validation needs more trades than Essential can provide:

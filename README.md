@@ -2,7 +2,7 @@
 
 MNQ (1m) multi-engine TradingView indicator, built phase by phase in Pine Script v6.
 
-- `pine/MNQ_Engine_SingleFile.pine`: **paste this one** (library built in, works on any plan incl. Essential)
+- `pine/MNQ_Engine_SingleFile.pine`: **paste this one** (library built in, works on any plan incl. Essential). Full engine on 1m; view-only (HTF bias + levels) above 1m
 - `pine/MNQCore.pine`: shared detection library (source of truth)
 - `pine/MNQ_Engine.pine`: indicator that imports the library
 - `pine/MNQ_Strategy_SingleFile.pine`: **backtest strategy**, one paste (Phase 7)

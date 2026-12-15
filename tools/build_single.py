@@ -57,9 +57,12 @@ strat = []
 for ln in ind:
     if ln.startswith("indicator("):
         ln = STRAT
+    if ln.startswith("bool   allowView "):
+        ln = "bool   allowView        = false   // backtest: 1m only (signals and fills exist only on a 1m chart)"
     if ln.startswith("int    entryMethod = "):
         ln = "int    entryMethod = 3   // backtest: E3 only (a limit fill cannot be confirmed by a bar-close check without lookahead)"
     strat.append(ln)
+assert any(l.startswith("bool   allowView        = false") for l in strat)
 strat = "\n".join(strat) + "\n" + appendix
 (root / "pine/MNQ_Strategy.pine").write_text(strat)
 
