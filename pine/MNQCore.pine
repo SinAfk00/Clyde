@@ -1,5 +1,5 @@
 //@version=6
-// @description MNQ core detection library, shared by the indicator and the (later) strategy. Phase 2: HTF bias engine. Phase 3: liquidity pools, equal highs/lows, sweep classification, RVOL baseline. Structure + trend score per HTF, combined bias, alignment, bias label, setup trend tag, premium/discount. All values come from CONFIRMED higher-timeframe bars only. The bias is information only: it never gates a setup.
+// @description MNQ core detection library, shared by the indicator and the (later) strategy. Phase 2: HTF bias engine. Phase 3: liquidity pools, equal highs/lows, sweep classification, RVOL baseline. Phase 4: estimated order flow (Tier C). Phases 5-6: 1M execution, risk, score. Structure + trend score per HTF, combined bias, alignment, bias label, setup trend tag, premium/discount. All values come from CONFIRMED higher-timeframe bars only. The bias is information only: it never gates a setup.
 library("MNQCore", overlay = true)
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -21,8 +21,7 @@ library("MNQCore", overlay = true)
 //                             5 Potential absorption (volume estimate)
 //  Event dir               : +1 long (lows swept) · -1 short (highs swept)
 //
-//  ROADMAP HOOKS: Phase 4 adds order flow behind a provider tier (A = footprint, later; B = 1-second intrabar
-//  estimate; C = bar estimate). Every Phase 4 output will be labelled
+//  Order flow: Tier C (bar estimate) only. Every flow output is labelled
 //  "estimated". Nothing in this file calls request.footprint.
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -838,6 +837,596 @@ export rvolStep(RvolBase rb, int mod, float vol, int minSamples) =>
     rb.cnt.set(mod, k + 1)
     float rv = not na(med) and med > 0 ? vol / med : na
     [rv, m]
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  PHASE 4: ORDER FLOW, TIER C ESTIMATE
+//  Buy share = (close - low) / (high - low); est. delta = volume * (2*share - 1).
+//  ESTIMATED from bar ranges. This is NOT real bid/ask delta.
+//  Tier B (1-second intrabar) needs seconds data (not on every plan); Tier A
+//  (footprint) is not used. Both can be added later behind the same FlowStats.
+//  Flow state:  0 Insufficient data · 1 Balanced · ±2 Buyers/Sellers dominant
+//               ±3 Potential bullish/bearish absorption
+//               ±4 Potential bullish/bearish exhaustion   (sign = implied direction)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// @function Estimated bar delta (Tier C). Not real bid/ask delta.
+// @param h High.
+// @param l Low.
+// @param c Close.
+// @param v Volume.
+// @returns v * (2 * (c - l) / (h - l) - 1); 0 for a zero-range bar.
+export barDelta(float h, float l, float c, float v) =>
+    float share = h > l ? (c - l) / (h - l) : 0.5
+    v * (2.0 * share - 1.0)
+
+// @type Order-flow statistics of one window (estimated).
+// @field imb Imbalance I = sum(delta) / sum(volume).
+// @field rvol Window volume / baseline volume (na while the baseline is incomplete).
+// @field buyRatio Estimated buy volume / (0.5 * baseline volume).
+// @field sellRatio Estimated sell volume / (0.5 * baseline volume).
+// @field impact Price impact = |progress| / |sum delta|.
+// @field impactPct Percentile of impact versus the time-of-day baseline (0..1).
+// @field progress Close of the last bar minus open of the first bar.
+// @field sumDelta Sum of estimated delta.
+// @field sumVol Sum of volume.
+// @field state Flow state code.
+export type FlowStats
+    float imb
+    float rvol
+    float buyRatio
+    float sellRatio
+    float impact
+    float impactPct
+    float progress
+    float sumDelta
+    float sumVol
+    int   state = 0
+
+// @type Order-flow thresholds.
+// @field domImb |I| for dominance (0.15).
+// @field domRvol RVOL for dominance (1.0).
+// @field absImb |I| for absorption (0.20).
+// @field absVolMult Sell (buy) volume vs baseline for absorption (1.5).
+// @field absImpactPct Impact percentile ceiling for absorption (0.20).
+// @field exhShift Imbalance weakening for exhaustion (0.10).
+export type FlowParams
+    float domImb
+    float domRvol
+    float absImb
+    float absVolMult
+    float absImpactPct
+    float exhShift
+
+// @type Rolling price-impact samples per 30-minute bucket of the day.
+// @field vals Ring buffer: bucket * depth + slot.
+// @field cnt Samples stored per bucket.
+// @field depth Samples kept per bucket.
+export type ImpactBase
+    array<float> vals
+    array<int>   cnt
+    int          depth
+
+// @function New impact baseline.
+// @param depth Samples kept per 30-minute bucket.
+// @returns ImpactBase.
+export newImpactBase(int depth) =>
+    ImpactBase.new(array.new<float>(48 * depth, na), array.new<int>(48, 0), depth)
+
+// @function Percentile of x among stored samples of a bucket (call before impactInsert: no lookahead).
+// @param ib ImpactBase.
+// @param bucket 0..47.
+// @param x Impact value.
+// @param minSamples Min samples, else na.
+// @returns 0..1 or na.
+export impactPercentile(ImpactBase ib, int bucket, float x, int minSamples) =>
+    float pct = na
+    int   m   = math.min(ib.cnt.get(bucket), ib.depth)
+    if not na(x) and m >= minSamples and m > 0
+        int below = 0
+        for i = 0 to m - 1
+            float v = ib.vals.get(bucket * ib.depth + i)
+            if not na(v) and v < x
+                below += 1
+        pct := float(below) / float(m)
+    pct
+
+// @function Stores an impact sample.
+// @param ib ImpactBase.
+// @param bucket 0..47.
+// @param x Impact value (na is ignored).
+// @returns Samples in the bucket.
+export impactInsert(ImpactBase ib, int bucket, float x) =>
+    int k = ib.cnt.get(bucket)
+    if not na(x)
+        ib.vals.set(bucket * ib.depth + (k % ib.depth), x)
+        ib.cnt.set(bucket, k + 1)
+    ib.cnt.get(bucket)
+
+// @function Builds window statistics from sums.
+// @param sumVol Sum of volume.
+// @param sumDelta Sum of estimated delta.
+// @param sumBase Sum of baseline (median) volume.
+// @param baseComplete Every bar of the window had a baseline.
+// @param progress Close(last) - open(first).
+// @returns FlowStats (state not yet classified).
+export makeFlow(float sumVol, float sumDelta, float sumBase, bool baseComplete, float progress) =>
+    bool  okB     = baseComplete and not na(sumBase) and sumBase > 0
+    float estBuy  = (sumVol + sumDelta) / 2
+    float estSell = (sumVol - sumDelta) / 2
+    FlowStats.new(imb = not na(sumVol) and sumVol > 0 ? sumDelta / sumVol : na, rvol = okB ? sumVol / sumBase : na, buyRatio = okB ? estBuy / (0.5 * sumBase) : na, sellRatio = okB ? estSell / (0.5 * sumBase) : na, impact = not na(sumDelta) and math.abs(sumDelta) > 0 ? math.abs(progress) / math.abs(sumDelta) : na, progress = progress, sumDelta = sumDelta, sumVol = sumVol)
+
+// @function Classifies a window. Priority: Insufficient > Absorption > Exhaustion > Dominant > Balanced.
+// @param f FlowStats.
+// @param impactPct Impact percentile (na allowed: absorption then cannot trigger).
+// @param extendDir Price made a new extreme in this window versus the prior window: -1 lower, +1 higher, 0 n/a.
+// @param priorImb Imbalance of the prior window (na allowed).
+// @param p FlowParams.
+// @returns State code.
+export classifyFlow(FlowStats f, float impactPct, int extendDir, float priorImb, FlowParams p) =>
+    f.impactPct := impactPct
+    int st = 1
+    if na(f.imb) or na(f.rvol)
+        st := 0
+    else if f.imb <= -p.absImb and f.sellRatio >= p.absVolMult and not na(impactPct) and impactPct <= p.absImpactPct
+        st := 3
+    else if f.imb >= p.absImb and f.buyRatio >= p.absVolMult and not na(impactPct) and impactPct <= p.absImpactPct
+        st := -3
+    else if extendDir == -1 and not na(priorImb) and priorImb < 0 and f.imb >= priorImb + p.exhShift
+        st := 4
+    else if extendDir == 1 and not na(priorImb) and priorImb > 0 and f.imb <= priorImb - p.exhShift
+        st := -4
+    else if f.imb >= p.domImb and f.rvol >= p.domRvol
+        st := 2
+    else if f.imb <= -p.domImb and f.rvol >= p.domRvol
+        st := -2
+    f.state := st
+    st
+
+// @function Flow state text (always marked estimated by the caller).
+// @param st State code.
+// @returns Text.
+export flowStateText(int st) =>
+    string s = switch st
+        1  => "Balanced"
+        2  => "Buyers dominant"
+        -2 => "Sellers dominant"
+        3  => "Potential bullish absorption"
+        -3 => "Potential bearish absorption"
+        4  => "Potential bullish exhaustion"
+        -4 => "Potential bearish exhaustion"
+        => "Insufficient data"
+    s
+
+// @function One-line flow summary.
+// @param f FlowStats (na allowed).
+// @returns Text, e.g. "Buyers dominant (est.) · I +0.21 · RVOL 1.30".
+export flowSummary(FlowStats f) =>
+    string s = na(f) ? "n/a" : flowStateText(f.state) + " (est.) · I " + (na(f.imb) ? "n/a" : (f.imb >= 0 ? "+" : "") + str.tostring(f.imb, "0.00")) + " · RVOL " + fmtPt(f.rvol)
+    s
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  PHASE 5: 1M EXECUTION  ·  PHASE 6: RISK & SCORE
+//  Setup stage: 1 waiting for MSS · 2 FVG armed (waiting for retest)
+//               3 signal · -1 rejected / expired (reason says why)
+//  Entry method: 1 E1 FVG edge · 2 E2 FVG 50% · 3 E3 next-bar market (default)
+//  Stop anchor : 1 sweep extreme · 2 FVG far edge
+// ═══════════════════════════════════════════════════════════════════════════
+
+// @type Execution and risk thresholds.
+// @field dispBodyAtr Displacement body >= x*ATR (1.2).
+// @field dispBodyPct Displacement body >= share of range (0.60).
+// @field mssWindow MSS must come within N bars of the sweep extreme (20).
+// @field fvgMinTicks FVG min size in ticks (2).
+// @field fvgMinAtr FVG min size in ATR (0.25).
+// @field fvgExpiry FVG expires N bars after it forms (60).
+// @field fvgGrace Bars after the MSS allowed for the FVG to complete (2).
+// @field entryMethod 1 E1, 2 E2, 3 E3.
+// @field retestImbMin Retest imbalance floor for longs (-0.10; mirrored for shorts).
+// @field stopAnchor 1 sweep extreme, 2 FVG far edge.
+// @field stopTicks Stop buffer ticks (2).
+// @field stopAtr Stop buffer ATR (0.10).
+// @field maxRAtr Skip if risk > x*ATR (3.0).
+// @field minRAtr Skip if risk < x*ATR (0.5).
+// @field tp2MinR TP2 = nearest pool at least x R away (2.0).
+// @field pointValue $ per point per contract (MNQ = 2).
+// @field riskUsd $ risk per trade for sizing.
+// @field maxQty Contract cap.
+// @field minScore Min score to signal.
+export type ExecParams
+    float dispBodyAtr
+    float dispBodyPct
+    int   mssWindow
+    int   fvgMinTicks
+    float fvgMinAtr
+    int   fvgExpiry
+    int   fvgGrace
+    int   entryMethod
+    float retestImbMin
+    int   stopAnchor
+    int   stopTicks
+    float stopAtr
+    float maxRAtr
+    float minRAtr
+    float tp2MinR
+    float pointValue
+    float riskUsd
+    int   maxQty
+    int   minScore
+
+// @type The values of one confirmed 1m bar that the execution engine needs.
+// @field bi Bar index.
+// @field t Bar time.
+// @field o Open.
+// @field h High.
+// @field l Low.
+// @field c Close.
+// @field atr 1m ATR.
+// @field swingHi Last confirmed 1M swing high (L=2).
+// @field swingLo Last confirmed 1M swing low (L=2).
+// @field dispUp Bullish displacement candle.
+// @field dispDn Bearish displacement candle.
+// @field bodyAtr Body / ATR.
+// @field fvgUp Bullish FVG completed on this bar.
+// @field fvgUpTop Its top (low of this bar).
+// @field fvgUpBot Its bottom (high two bars back).
+// @field fvgUpMidDisp Its middle bar was a bullish displacement candle.
+// @field fvgDn Bearish FVG completed on this bar.
+// @field fvgDnTop Its top (low two bars back).
+// @field fvgDnBot Its bottom (high of this bar).
+// @field fvgDnMidDisp Its middle bar was a bearish displacement candle.
+export type BarIn
+    int   bi
+    int   t
+    float o
+    float h
+    float l
+    float c
+    float atr
+    float swingHi
+    float swingLo
+    bool  dispUp
+    bool  dispDn
+    float bodyAtr
+    bool  fvgUp
+    float fvgUpTop
+    float fvgUpBot
+    bool  fvgUpMidDisp
+    bool  fvgDn
+    float fvgDnTop
+    float fvgDnBot
+    bool  fvgDnMidDisp
+
+// @type One trade setup, from sweep to signal or rejection.
+// @field id Setup ID, e.g. LONG-261215-0947-PDL (one per sweep and FVG).
+// @field dir +1 long, -1 short.
+// @field stage Stage code.
+// @field sw The sweep event.
+// @field sweepBar Bar of the sweep extreme.
+// @field dispSeen A displacement candle in the setup direction occurred.
+// @field dispBody Strongest displacement body in ATR.
+// @field mssBar MSS bar.
+// @field mssLevel Swing level broken by the MSS.
+// @field fvgTop FVG top.
+// @field fvgBot FVG bottom.
+// @field fvgAtr FVG size in ATR.
+// @field fvgBar Bar the FVG completed.
+// @field fvgDisp FVG middle bar was a displacement candle.
+// @field touchBar First bar that traded into the entry level.
+// @field fApproach Flow of the 10 bars before the sweep.
+// @field fSweep Flow of the sweep window.
+// @field fRetest Flow of the retest window.
+// @field entry Entry price (E3: signal close, the next bar opens near it).
+// @field stop Stop price.
+// @field riskPts Risk in points.
+// @field tp1 TP1 (1R).
+// @field tp2 TP2 (nearest pool >= 2R, else 2R).
+// @field tp2Name TP2 source.
+// @field tp3 TP3 (next HTF/session pool beyond TP2).
+// @field tp3Name TP3 source.
+// @field qty Contracts from the $ risk.
+// @field score Score out of 100 (priors, uncalibrated, not a probability).
+// @field scoreTxt Score breakdown.
+// @field trendTag HTF trend tag at signal (+1/0/-1). Information only.
+// @field lastCheck Last failed order-flow check (while waiting).
+// @field reason Why it signalled (checklist) or why it was rejected.
+// @field doneBar Bar the setup signalled or was rejected.
+// @field doneTime Time of doneBar.
+// @field zone FVG box drawn by the indicator.
+export type Setup
+    string     id
+    int        dir
+    int        stage    = 1
+    SweepEvent sw
+    int        sweepBar
+    bool       dispSeen = false
+    float      dispBody
+    int        mssBar
+    float      mssLevel
+    float      fvgTop
+    float      fvgBot
+    float      fvgAtr
+    int        fvgBar
+    bool       fvgDisp  = false
+    int        touchBar
+    FlowStats  fApproach
+    FlowStats  fSweep
+    FlowStats  fRetest
+    float      entry
+    float      stop
+    float      riskPts
+    float      tp1
+    float      tp2
+    string     tp2Name  = ""
+    float      tp3
+    string     tp3Name  = ""
+    int        qty      = 0
+    int        score    = 0
+    string     scoreTxt = ""
+    int        trendTag = 0
+    string     lastCheck = ""
+    string     reason   = ""
+    int        doneBar
+    int        doneTime
+    box        zone
+
+// @function Displacement candle: body >= bodyAtr*ATR, body >= bodyPct of range, in direction dir.
+// @param o Open.
+// @param h High.
+// @param l Low.
+// @param c Close.
+// @param atr ATR (previous bar recommended).
+// @param bodyAtr 1.2.
+// @param bodyPct 0.60.
+// @param dir +1 / -1.
+// @returns true if displacement.
+export isDisplacement(float o, float h, float l, float c, float atr, float bodyAtr, float bodyPct, int dir) =>
+    float body = math.abs(c - o)
+    float rng  = h - l
+    bool  ok   = (dir == 1 ? c > o : c < o) and rng > 0 and body >= bodyAtr * atr and body / rng >= bodyPct
+    ok
+
+// @function New setup from a resolved sweep.
+// @param e Sweep event (valid or unconfirmed).
+// @param fa Approach-window flow.
+// @param fs Sweep-window flow.
+// @returns Setup at stage 1.
+export newSetup(SweepEvent e, FlowStats fa, FlowStats fs) =>
+    Setup.new(id = (e.dir == 1 ? "LONG" : "SHORT") + str.substring(e.id, 4), dir = e.dir, stage = 1, sw = e, sweepBar = e.extremeBar, fApproach = fa, fSweep = fs)
+
+rejectSetup(Setup s, string why, int bi, int t) =>
+    s.stage    := -1
+    s.reason   := why
+    s.doneBar  := bi
+    s.doneTime := t
+    -1
+
+// @function Advances a setup by one confirmed bar.
+// Stage 1: displacement and FVG are tracked from the sweep extreme on; MSS = close beyond the last 1M swing (L=2) with a displacement candle seen, within mssWindow bars; then an FVG (>= max(ticks, x*ATR), formed after the sweep) must exist by MSS + fvgGrace bars. The setup dies if the sweep extreme is taken out first.
+// Stage 2: rejected on a close beyond the FVG's far edge (mitigated) or after fvgExpiry bars; otherwise reports a touch of the entry level.
+// @param s Setup.
+// @param b Bar values.
+// @param p ExecParams.
+// @param allowEntry false while replaying bars that closed before the setup existed.
+// @returns 0 nothing, 1 FVG armed, 2 entry level touched (caller runs tryEntry), -1 rejected.
+export stepSetup(Setup s, BarIn b, ExecParams p, bool allowEntry) =>
+    int ev = 0
+    int d  = s.dir
+    if s.stage == 1
+        bool extremeLost = b.bi > s.sweepBar and (d == 1 ? b.l < s.sw.extreme : b.h > s.sw.extreme)
+        if extremeLost
+            ev := rejectSetup(s, "Sweep extreme " + fmtPt(s.sw.extreme) + " taken out before an MSS", b.bi, b.t)
+        else
+            if b.bi >= s.sweepBar and (d == 1 ? b.dispUp : b.dispDn)
+                s.dispSeen := true
+                s.dispBody := na(s.dispBody) ? b.bodyAtr : math.max(s.dispBody, b.bodyAtr)
+            bool fNow = d == 1 ? b.fvgUp : b.fvgDn
+            if fNow and b.bi - 2 >= s.sweepBar
+                float top     = d == 1 ? b.fvgUpTop : b.fvgDnTop
+                float bot     = d == 1 ? b.fvgUpBot : b.fvgDnBot
+                bool  mid     = d == 1 ? b.fvgUpMidDisp : b.fvgDnMidDisp
+                float minSize = math.max(p.fvgMinTicks * syminfo.mintick, p.fvgMinAtr * b.atr)
+                if top - bot >= minSize and (na(s.fvgBar) or mid or not s.fvgDisp)
+                    s.fvgTop  := top
+                    s.fvgBot  := bot
+                    s.fvgAtr  := (top - bot) / b.atr
+                    s.fvgBar  := b.bi
+                    s.fvgDisp := mid
+            if na(s.mssBar)
+                float lvl = d == 1 ? b.swingHi : b.swingLo
+                bool  brk = not na(lvl) and (d == 1 ? b.c > lvl : b.c < lvl)
+                if brk and s.dispSeen and b.bi > s.sweepBar
+                    s.mssBar   := b.bi
+                    s.mssLevel := lvl
+                else if b.bi - s.sweepBar >= p.mssWindow
+                    ev := rejectSetup(s, "No MSS with a displacement candle within " + str.tostring(p.mssWindow) + " bars of the sweep" + (s.dispSeen ? "" : " (no displacement: body ≥ " + str.tostring(p.dispBodyAtr) + "×ATR and ≥ " + str.tostring(p.dispBodyPct * 100, "0") + "% of range)"), b.bi, b.t)
+            if s.stage == 1 and not na(s.mssBar)
+                if not na(s.fvgBar)
+                    s.stage := 2
+                    ev      := 1
+                else if b.bi - s.mssBar >= p.fvgGrace
+                    ev := rejectSetup(s, "MSS at " + fmtPt(s.mssLevel) + " but no FVG ≥ max(" + str.tostring(p.fvgMinTicks) + " ticks, " + str.tostring(p.fvgMinAtr) + "×ATR) in the move", b.bi, b.t)
+    else if s.stage == 2 and b.bi > s.fvgBar
+        bool mitigated = d == 1 ? b.c < s.fvgBot : b.c > s.fvgTop
+        if mitigated
+            ev := rejectSetup(s, "FVG " + fmtPt(s.fvgBot) + "–" + fmtPt(s.fvgTop) + " mitigated: close beyond it before an entry", b.bi, b.t)
+        else if b.bi - s.fvgBar > p.fvgExpiry
+            ev := rejectSetup(s, "FVG expired: no valid entry within " + str.tostring(p.fvgExpiry) + " bars", b.bi, b.t)
+        else
+            float edge  = d == 1 ? s.fvgTop : s.fvgBot
+            float lvl   = p.entryMethod == 2 ? (s.fvgTop + s.fvgBot) / 2 : edge
+            bool  touch = d == 1 ? b.l <= lvl : b.h >= lvl
+            if touch and na(s.touchBar)
+                s.touchBar := b.bi
+            if touch and allowEntry
+                ev := 2
+    ev
+
+// @function Entry price for the method.
+// @param s Setup (stage 2).
+// @param c Signal bar close (E3).
+// @param method 1 E1, 2 E2, 3 E3.
+// @returns Price.
+export entryPrice(Setup s, float c, int method) =>
+    float px = method == 3 ? c : method == 2 ? (s.fvgTop + s.fvgBot) / 2 : s.dir == 1 ? s.fvgTop : s.fvgBot
+    px
+
+// @function TP2 = nearest pool at least minR*R beyond entry (else minR*R). TP3 = nearest session/HTF pool (kind >= 5) beyond TP2.
+// @param pools Pools on the target side (high pools for longs).
+// @param dir +1 / -1.
+// @param entry Entry.
+// @param r Risk in points.
+// @param minR 2.0.
+// @returns [tp2, tp2Name, tp3, tp3Name]
+export findTargets(array<Pool> pools, int dir, float entry, float r, float minR) =>
+    float  need = entry + dir * minR * r
+    float  tp2  = na
+    string n2   = ""
+    for p in pools
+        bool beyond = dir == 1 ? p.level >= need : p.level <= need
+        if beyond and (na(tp2) or math.abs(p.level - entry) < math.abs(tp2 - entry))
+            tp2 := p.level
+            n2  := poolName(p.kind, p.side, p.count)
+    if na(tp2)
+        tp2 := need
+        n2  := str.tostring(minR) + "R"
+    float  tp3 = na
+    string n3  = ""
+    for p in pools
+        bool beyond = dir == 1 ? p.level > tp2 : p.level < tp2
+        if p.kind >= 5 and beyond and (na(tp3) or math.abs(p.level - entry) < math.abs(tp3 - entry))
+            tp3 := p.level
+            n3  := poolName(p.kind, p.side, p.count)
+    [tp2, n2, tp3, n3]
+
+addPts(string tx, string name, int pts) =>
+    tx + "\n" + (pts >= 0 ? "+" : "") + str.tostring(pts) + "  " + name
+
+// @function Setup score out of 100. PRIORS, not calibrated, NOT a win probability. HTF alignment adds points only for with-trend setups.
+// @param s Setup with risk and targets filled.
+// @param alignCode Alignment code.
+// @param pd Premium/discount p (na allowed).
+// @param eqBand Equilibrium band.
+// @returns [score, breakdown]
+export scoreSetup(Setup s, int alignCode, float pd, float eqBand) =>
+    int        d  = s.dir
+    SweepEvent e  = s.sw
+    int        sc = 0
+    string     tx = "Score (priors, uncalibrated, not a probability)"
+    int a = e.cls == 1 ? 15 : 5
+    sc += a
+    tx := addPts(tx, e.cls == 1 ? "valid sweep" : "unconfirmed sweep", a)
+    int k  = e.kind
+    int pk = k >= 8 ? 10 : k >= 5 ? 8 : k == 3 ? 7 : k == 4 ? 6 : k == 2 ? 4 : 2
+    sc += pk
+    tx := addPts(tx, "pool " + poolName(e.kind, e.side, 1), pk)
+    if e.nPools >= 2
+        sc += 5
+        tx := addPts(tx, "pool confluence x" + str.tostring(e.nPools), 5)
+    if not na(e.rvolMax) and e.rvolMax >= 1.5
+        sc += 5
+        tx := addPts(tx, "sweep RVOL " + fmtPt(e.rvolMax), 5)
+    int dp = not na(s.dispBody) and s.dispBody >= 1.5 ? 10 : 6
+    sc += dp
+    tx := addPts(tx, "displacement " + fmtPt(s.dispBody) + "×ATR", dp)
+    if s.fvgDisp
+        sc += 5
+        tx := addPts(tx, "FVG from a displacement candle", 5)
+    int fp = not na(s.fvgAtr) and s.fvgAtr >= 0.5 ? 5 : 2
+    sc += fp
+    tx := addPts(tx, "FVG " + fmtPt(s.fvgAtr) + "×ATR", fp)
+    int stS = na(s.fSweep) ? 0 : s.fSweep.state * d
+    int stA = na(s.fApproach) ? 0 : s.fApproach.state * d
+    int best = math.max(stS, stA)
+    int ofp = best >= 3 ? 10 : best == 2 ? 5 : stS == -2 ? -5 : 0
+    if ofp != 0
+        sc += ofp
+        tx := addPts(tx, "sweep/approach flow (est.)", ofp)
+    sc += 5
+    tx := addPts(tx, "retest flow check passed (est.)", 5)
+    if not na(s.fRetest) and not na(s.fRetest.imb) and s.fRetest.imb * d >= 0.10
+        sc += 5
+        tx := addPts(tx, "retest imbalance " + fmtPt(s.fRetest.imb) + " (est.)", 5)
+    int ht = s.trendTag == 1 ? (alignCode == 3 ? 15 : alignCode == 2 ? 10 : 0) : 0
+    if ht > 0
+        sc += ht
+        tx := addPts(tx, "with-trend, " + (alignCode == 3 ? "full" : "partial") + " HTF alignment", ht)
+    bool pdOk = not na(pd) and (d == 1 ? pd < 0.5 - eqBand : pd > 0.5 + eqBand)
+    if pdOk
+        sc += 5
+        tx := addPts(tx, d == 1 ? "entry in 30M discount" : "entry in 30M premium", 5)
+    if not na(s.tp2) and s.riskPts > 0 and math.abs(s.tp2 - s.entry) / s.riskPts >= 3
+        sc += 5
+        tx := addPts(tx, "TP2 ≥ 3R", 5)
+    sc := math.max(0, math.min(100, sc))
+    [sc, tx]
+
+// @function Runs the entry check on a touch and, if it passes, fills risk, targets, size and score.
+// Check (estimated flow): retest I >= retestImbMin for longs (<= -retestImbMin for shorts) and signal-bar delta > 0 (< 0 for shorts).
+// Risk: stop beyond the anchor by max(ticks, x*ATR); skip if R > maxRAtr*ATR or R < minRAtr*ATR.
+// @param s Setup at stage 2.
+// @param fr Retest-window flow.
+// @param sigDelta Estimated delta of the signal bar.
+// @param entryPx Entry price.
+// @param atr 1m ATR.
+// @param targets Pools on the target side.
+// @param biasLbl HTF bias label.
+// @param alignCode HTF alignment code.
+// @param pd Premium/discount p.
+// @param eqBand Equilibrium band.
+// @param p ExecParams.
+// @param bi Bar index.
+// @param t Bar time.
+// @returns 1 signal, 0 keep waiting (E3 check failed), -1 rejected.
+export tryEntry(Setup s, FlowStats fr, float sigDelta, float entryPx, float atr, array<Pool> targets, int biasLbl, int alignCode, float pd, float eqBand, ExecParams p, int bi, int t) =>
+    int  res   = 0
+    int  d     = s.dir
+    bool imbOk = not na(fr.imb) and (d == 1 ? fr.imb >= p.retestImbMin : fr.imb <= -p.retestImbMin)
+    bool dOk   = not na(sigDelta) and (d == 1 ? sigDelta > 0 : sigDelta < 0)
+    s.fRetest  := fr
+    string flowTxt = "retest I " + fmtPt(fr.imb) + " (need " + (d == 1 ? "≥ " + fmtPt(p.retestImbMin) : "≤ " + fmtPt(-p.retestImbMin)) + ") " + (imbOk ? "✓" : "✗") + " · signal-bar delta " + str.tostring(sigDelta, "0") + " (need " + (d == 1 ? "> 0" : "< 0") + ") " + (dOk ? "✓" : "✗")
+    if not (imbOk and dOk)
+        if p.entryMethod == 3
+            s.lastCheck := "Order-flow check failed (est.): " + flowTxt
+        else
+            res := rejectSetup(s, "Limit touched but order-flow check failed (est.): " + flowTxt, bi, t)
+    else
+        float buf    = math.max(p.stopTicks * syminfo.mintick, p.stopAtr * atr)
+        float anchor = p.stopAnchor == 1 ? s.sw.extreme : d == 1 ? s.fvgBot : s.fvgTop
+        float stop   = d == 1 ? anchor - buf : anchor + buf
+        float r      = d == 1 ? entryPx - stop : stop - entryPx
+        if r <= 0 or r > p.maxRAtr * atr or r < p.minRAtr * atr
+            res := rejectSetup(s, "Risk " + fmtPt(r) + " pt = " + fmtPt(r / atr) + "×ATR is outside " + fmtPt(p.minRAtr) + "–" + fmtPt(p.maxRAtr) + "×ATR: skipped", bi, t)
+        else
+            s.entry    := entryPx
+            s.stop     := stop
+            s.riskPts  := r
+            s.tp1      := entryPx + d * r
+            [tp2, n2, tp3, n3] = findTargets(targets, d, entryPx, r, p.tp2MinR)
+            s.tp2      := tp2
+            s.tp2Name  := n2
+            s.tp3      := tp3
+            s.tp3Name  := n3
+            s.qty      := math.min(p.maxQty, int(math.floor(p.riskUsd / (r * p.pointValue))))
+            s.trendTag := trendTag(d, biasLbl)
+            [sc, stx]   = scoreSetup(s, alignCode, pd, eqBand)
+            s.score    := sc
+            s.scoreTxt := stx
+            if sc < p.minScore
+                res := rejectSetup(s, "Score " + str.tostring(sc) + " < minimum " + str.tostring(p.minScore) + "\n" + stx, bi, t)
+            else
+                s.stage    := 3
+                s.doneBar  := bi
+                s.doneTime := t
+                s.reason   := "✓ " + sweepClassText(s.sw.cls) + ": " + s.sw.pools + " @ " + fmtPt(s.sw.level) + " (extreme " + fmtPt(s.sw.extreme) + ")\n✓ MSS: close beyond " + fmtPt(s.mssLevel) + ", " + str.tostring(s.mssBar - s.sweepBar) + " bars after the sweep\n✓ displacement " + fmtPt(s.dispBody) + "×ATR\n✓ FVG " + fmtPt(s.fvgBot) + "–" + fmtPt(s.fvgTop) + " (" + fmtPt(s.fvgAtr) + "×ATR)\n✓ " + flowTxt + "\n✓ risk " + fmtPt(r) + " pt = " + fmtPt(r / atr) + "×ATR\nSweep flow: " + flowSummary(s.fSweep) + "\nTrend tag: " + trendTagText(s.trendTag) + " (info only)"
+                res := 1
+    res
+
+// @function Stage text.
+// @param st Stage code.
+// @returns Text.
+export stageText(int st) =>
+    string s = st == 1 ? "waiting for MSS" : st == 2 ? "FVG armed" : st == 3 ? "signal" : st == -1 ? "rejected" : "n/a"
+    s
 
 // Library preview output (not used by importers).
 plot(close, "Library preview", display = display.none)

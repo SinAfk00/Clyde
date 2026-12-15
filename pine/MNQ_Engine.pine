@@ -1,8 +1,8 @@
 //@version=6
-indicator("MNQ Engine · Phase 3 (HTF bias + liquidity)", shorttitle = "MNQ P3", overlay = true, max_lines_count = 500, max_labels_count = 500)
+indicator("MNQ Engine · Phase 6 (bias · liquidity · est. flow · entries)", shorttitle = "MNQ P6", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 100)
 
-// ▼▼▼ Replace YOUR_USERNAME with your TradingView username, and 2 with the library version you published. ▼▼▼
-import YOUR_USERNAME/MNQCore/2 as core
+// ▼▼▼ Replace YOUR_USERNAME with your TradingView username, and 3 with the library version you published. ▼▼▼
+import YOUR_USERNAME/MNQCore/3 as core
 
 // ═══════════════════════════════ INPUTS: PHASE 2 ══════════════════════════
 string G_GUARD = "Chart guard"
@@ -66,26 +66,72 @@ float  absRvol        = input.float(1.5, "Potential absorption: RVOL ≥", minva
 int    absCooldown    = input.int(10, "Absorption: bars before same pool can flag again", minval = 1, group = G_RV)
 bool   absInclSwings  = input.bool(false, "Absorption: include plain 1M/5M swing pools", group = G_RV)
 
+// ═══════════════════════════════ INPUTS: PHASES 4–6 ═══════════════════════
+string G_OF = "Order flow (ESTIMATED, Tier C bar method)"
+float  ofDomImb    = input.float(0.15, "Dominant: |I| ≥", minval = 0.0, step = 0.01, group = G_OF, tooltip = "I = sum(est. delta) / sum(volume). Est. delta = volume × (2 × (close − low) / (high − low) − 1). This is an estimate from bar ranges, not real bid/ask delta. Seconds data (Tier B) is not available on every plan, so it is not used.")
+float  ofDomRvol   = input.float(1.0, "Dominant: RVOL ≥", minval = 0.0, step = 0.1, group = G_OF)
+float  ofAbsImb    = input.float(0.20, "Absorption: |I| ≥", minval = 0.0, step = 0.01, group = G_OF)
+float  ofAbsVol    = input.float(1.5, "Absorption: sell (buy) volume ≥ x × baseline", minval = 0.1, step = 0.1, group = G_OF)
+float  ofAbsImpact = input.float(0.20, "Absorption: price impact in bottom x", minval = 0.0, maxval = 1.0, step = 0.05, group = G_OF)
+float  ofExhShift  = input.float(0.10, "Exhaustion: imbalance weakens by ≥", minval = 0.0, step = 0.01, group = G_OF)
+int    ofApproach  = input.int(10, "Approach window (bars)", minval = 2, maxval = 50, group = G_OF)
+int    impactDepth = input.int(100, "Impact baseline: samples per 30-min bucket", minval = 10, maxval = 500, group = G_OF)
+int    impactMin   = input.int(20, "Impact baseline: min samples", minval = 5, maxval = 500, group = G_OF)
+float  retestImbMin = input.float(-0.10, "Entry check: retest I ≥ (longs; mirrored for shorts)", minval = -1.0, maxval = 1.0, step = 0.01, group = G_OF)
+
+string G_EX = "Execution (1M)"
+bool   allowUnconf = input.bool(false, "Also build setups from unconfirmed sweeps", group = G_EX)
+float  dispBodyAtr = input.float(1.2, "Displacement: body ≥ x × ATR", minval = 0.1, step = 0.1, group = G_EX)
+float  dispBodyPct = input.float(0.60, "Displacement: body ≥ share of range", minval = 0.1, maxval = 1.0, step = 0.05, group = G_EX)
+int    mssLen      = input.int(2, "MSS: 1M swing pivot length", minval = 1, maxval = 10, group = G_EX)
+int    mssWindow   = input.int(20, "MSS within N bars of the sweep", minval = 1, maxval = 100, group = G_EX)
+int    fvgMinTicks = input.int(2, "FVG min size: ticks", minval = 0, group = G_EX, inline = "fvg")
+float  fvgMinAtr   = input.float(0.25, "or x × ATR (larger wins)", minval = 0.0, step = 0.05, group = G_EX, inline = "fvg")
+int    fvgExpiry   = input.int(60, "FVG expires after N bars", minval = 1, maxval = 250, group = G_EX)
+int    fvgGrace    = input.int(2, "FVG may complete up to N bars after the MSS", minval = 0, maxval = 5, group = G_EX)
+string entryIn     = input.string("E3 next-bar market", "Entry method", options = ["E3 next-bar market", "E1 FVG edge", "E2 FVG 50%"], group = G_EX)
+
+string G_RK = "Risk & score"
+string stopIn     = input.string("Sweep extreme", "Stop anchor", options = ["Sweep extreme", "FVG far edge"], group = G_RK)
+int    stopTicks  = input.int(2, "Stop buffer: ticks", minval = 0, group = G_RK, inline = "sb")
+float  stopAtr    = input.float(0.10, "or x × ATR (larger wins)", minval = 0.0, step = 0.01, group = G_RK, inline = "sb")
+float  maxRAtr    = input.float(3.0, "Skip if risk > x × ATR", minval = 0.1, step = 0.1, group = G_RK)
+float  minRAtr    = input.float(0.5, "Skip if risk < x × ATR", minval = 0.0, step = 0.1, group = G_RK)
+float  tp2MinR    = input.float(2.0, "TP2: nearest pool at least x R", minval = 1.0, step = 0.5, group = G_RK)
+float  riskUsd    = input.float(100, "Risk per trade ($)", minval = 1, step = 10, group = G_RK)
+int    maxQty     = input.int(5, "Max contracts", minval = 1, maxval = 50, group = G_RK)
+float  pointValue = input.float(2.0, "$ per point per contract (MNQ = 2)", minval = 0.1, step = 0.1, group = G_RK)
+int    minScore   = input.int(50, "Min score to signal (priors, not a probability)", minval = 0, maxval = 100, group = G_RK)
+int    entryMethod = entryIn == "E1 FVG edge" ? 1 : entryIn == "E2 FVG 50%" ? 2 : 3
+int    stopAnchor  = stopIn == "FVG far edge" ? 2 : 1
+
 // ═══════════════════════════════ INPUTS: DISPLAY ══════════════════════════
 string G_D = "Display"
 bool   showTable  = input.bool(true, "Show dashboard", group = G_D)
+bool   compactDash = input.bool(true, "Compact dashboard (phone)", group = G_D)
 string tablePosIn = input.string("Top right", "Dashboard position", options = ["Top right", "Top left", "Bottom right", "Bottom left", "Middle right"], group = G_D)
 string tz         = input.string("America/New_York", "Display timezone", group = G_D)
-string markerMode = input.string("4H + 1H", "HTF BOS / CHoCH markers", options = ["None", "4H", "4H + 1H", "All"], group = G_D)
+string markerMode = input.string("None", "HTF BOS / CHoCH markers", options = ["None", "4H", "4H + 1H", "All"], group = G_D)
 color  bullCol    = input.color(#26a69a, "Bullish", group = G_D, inline = "c")
 color  bearCol    = input.color(#ef5350, "Bearish", group = G_D, inline = "c")
 color  neuCol     = input.color(#9598a1, "Neutral", group = G_D, inline = "c")
 
 string G_DL = "Display: liquidity"
 bool   showPools   = input.bool(true, "Draw nearest pools", group = G_DL)
-int    nPoolsDraw  = input.int(3, "Pools drawn per side", minval = 1, maxval = 10, group = G_DL)
+int    nPoolsDraw  = input.int(2, "Pools drawn per side", minval = 1, maxval = 10, group = G_DL)
 bool   showSwingPl = input.bool(false, "Also draw plain 1M/5M swing pools", group = G_DL)
 bool   showValid   = input.bool(true, "Label: valid sweeps", group = G_DL, inline = "l1")
-bool   showUnconf  = input.bool(true, "unconfirmed", group = G_DL, inline = "l1")
+bool   showUnconf  = input.bool(false, "unconfirmed", group = G_DL, inline = "l1")
 bool   showFailed  = input.bool(false, "Label: failed breakouts", group = G_DL, inline = "l2")
 bool   showCont    = input.bool(false, "continuations", group = G_DL, inline = "l2")
 bool   showAbs     = input.bool(false, "Label: potential absorption", group = G_DL)
 bool   alertValid  = input.bool(false, "alert() on valid sweeps (info, not an entry)", group = G_DL)
+
+string G_DS = "Display: setups & alerts"
+bool   showSignals  = input.bool(true, "Show signals with entry / stop / targets", group = G_DS)
+bool   showZones    = input.bool(true, "Show armed FVG zones", group = G_DS)
+bool   showRejects  = input.bool(false, "Mark rejected setups (✗, tap for reason)", group = G_DS)
+bool   alertSignals = input.bool(true, "alert() on signals (create one alert: Any alert() function call)", group = G_DS)
 
 string G_X = "Exit test"
 string bndTf      = input.string("Off", "Show HTF bar boundaries", options = ["Off", "4H", "1H", "30M"], group = G_X)
@@ -204,6 +250,8 @@ var array<core.Pool>       highPools = array.new<core.Pool>()
 var array<core.Pool>       lowPools  = array.new<core.Pool>()
 var array<core.SweepEvent> pending   = array.new<core.SweepEvent>()
 var array<core.SweepEvent> hist      = array.new<core.SweepEvent>()
+array<core.SweepEvent>     resolvedNow = array.new<core.SweepEvent>()
+float baseVol = na
 var core.SessionRange sAsia = core.SessionRange.new()
 var core.SessionRange sLon  = core.SessionRange.new()
 var core.SessionRange sNY   = core.SessionRange.new()
@@ -258,6 +306,7 @@ if barstate.isconfirmed
     [rv, rvN] = core.rvolStep(rvb, mod, volume, rvolMinSamples)
     rvolNow     := rv
     rvolSamples := rvN
+    baseVol     := not na(rv) and rv > 0 ? volume / rv : na
 
     // 3) Session windows
     bool endAsia = core.sessionUpdate(sAsia, inAsia, high, low, time, liqReady)
@@ -283,6 +332,8 @@ if barstate.isconfirmed
                 core.SweepEvent e = pending.get(i)
                 if core.updateSweep(e, open, high, low, close, bar_index, time, rvolNow, reclaimBars, failBars, wickMin, minRvol)
                     e.trendTag := core.trendTag(e.dir, biasLbl)
+                    if e.cls == 1 or (allowUnconf and e.cls == 2)
+                        resolvedNow.push(e)
                     pending.remove(i)
                     hist.push(e)
                     handleResolved(e)
@@ -335,6 +386,195 @@ if barstate.isconfirmed
         // 4e) Expire old swing / EQ pools
         core.prunePools(highPools, bar_index, maxAge1, maxAge5)
         core.prunePools(lowPools, bar_index, maxAge1, maxAge5)
+
+// ═══════════════════════════════ PHASES 4–6: FLOW, EXECUTION, RISK ════════
+// Order flow is ESTIMATED from bar ranges (Tier C). Never real bid/ask delta.
+float barD    = core.barDelta(high, low, close, volume)
+float cumV    = ta.cum(nz(volume))
+float cumD    = ta.cum(nz(barD))
+float cumB    = ta.cum(nz(baseVol))
+float cumBN   = ta.cum(na(baseVol) ? 0.0 : 1.0)
+float ph2     = ta.pivothigh(high, mssLen, mssLen)
+float pl2     = ta.pivotlow(low, mssLen, mssLen)
+var float swHi2 = na
+var float swLo2 = na
+if not na(ph2)
+    swHi2 := ph2
+if not na(pl2)
+    swLo2 := pl2
+bool  dispUp  = core.isDisplacement(open, high, low, close, atrPrev, dispBodyAtr, dispBodyPct, 1)
+bool  dispDn  = core.isDisplacement(open, high, low, close, atrPrev, dispBodyAtr, dispBodyPct, -1)
+float bodyAtr = math.abs(close - open) / atrPrev
+bool  fvgUp   = low > high[2]
+bool  fvgDn   = high < low[2]
+int   bucket  = int(math.floor(mod / 30.0))
+
+max_bars_back(cumV, 300)
+max_bars_back(cumD, 300)
+max_bars_back(cumB, 300)
+max_bars_back(cumBN, 300)
+max_bars_back(open, 300)
+max_bars_back(high, 300)
+max_bars_back(low, 300)
+max_bars_back(close, 300)
+max_bars_back(time, 300)
+max_bars_back(atr1, 300)
+max_bars_back(swHi2, 300)
+max_bars_back(swLo2, 300)
+max_bars_back(dispUp, 300)
+max_bars_back(dispDn, 300)
+max_bars_back(bodyAtr, 300)
+max_bars_back(fvgUp, 300)
+max_bars_back(fvgDn, 300)
+
+var core.FlowParams flowP = core.FlowParams.new(ofDomImb, ofDomRvol, ofAbsImb, ofAbsVol, ofAbsImpact, ofExhShift)
+var core.ExecParams execP = core.ExecParams.new(dispBodyAtr, dispBodyPct, mssWindow, fvgMinTicks, fvgMinAtr, fvgExpiry, fvgGrace, entryMethod, retestImbMin, stopAnchor, stopTicks, stopAtr, maxRAtr, minRAtr, tp2MinR, pointValue, riskUsd, maxQty, minScore)
+var core.ImpactBase impB  = core.newImpactBase(impactDepth)
+var core.Setup longS  = na
+var core.Setup shortS = na
+var array<core.Setup> setupHist = array.new<core.Setup>()
+var core.FlowStats rollF = na
+var string lastSigId = ""
+
+// Window of `len` bars ending `back` bars ago (all closed bars).
+flowWin(int back, int len) =>
+    float sV   = cumV[back] - cumV[back + len]
+    float sD   = cumD[back] - cumD[back + len]
+    float sB   = cumB[back] - cumB[back + len]
+    float nB   = cumBN[back] - cumBN[back + len]
+    float prog = close[back] - open[back + len - 1]
+    core.makeFlow(sV, sD, sB, nB >= len, prog)
+
+classified(core.FlowStats f, int extendDir, float priorImb) =>
+    core.classifyFlow(f, core.impactPercentile(impB, bucket, f.impact, impactMin), extendDir, priorImb, flowP)
+    f
+
+barAt(int i) =>
+    core.BarIn.new(bar_index - i, time[i], open[i], high[i], low[i], close[i], atr1[i], swHi2[i], swLo2[i], dispUp[i], dispDn[i], bodyAtr[i], fvgUp[i], low[i], high[i + 2], dispUp[i + 1], fvgDn[i], low[i + 2], high[i], dispDn[i + 1])
+
+px(float x) => na(x) ? "n/a" : str.tostring(x, format.mintick)
+
+sigText(core.Setup s) =>
+    s.id + "\nEntry " + px(s.entry) + (entryMethod == 3 ? " (market next bar, ≈ this close)" : " (limit)") + "\nStop " + px(s.stop) + " · risk " + fmtN(s.riskPts) + " pt\nTP1 " + px(s.tp1) + " (1R)\nTP2 " + px(s.tp2) + " (" + s.tp2Name + ")\nTP3 " + (na(s.tp3) ? "n/a" : px(s.tp3) + " (" + s.tp3Name + ")") + "\nSize " + str.tostring(s.qty) + " MNQ for $" + str.tostring(riskUsd) + " risk" + (s.qty == 0 ? " (1 contract risks more than the budget)" : "") + "\n\n" + s.reason + "\n\n" + s.scoreTxt
+
+armZone(core.Setup s) =>
+    if showZones and na(s.zone)
+        color c = s.dir == 1 ? bullCol : bearCol
+        s.zone := box.new(s.fvgBar - 2, s.fvgTop, bar_index + 1, s.fvgBot, xloc = xloc.bar_index, border_color = color.new(c, 50), bgcolor = color.new(c, 85), text = "FVG", text_size = size.tiny, text_color = color.new(color.white, 40), text_halign = text.align_right)
+    true
+
+closeZone(core.Setup s) =>
+    if not na(s.zone)
+        s.zone.set_right(bar_index)
+        if s.stage == -1
+            s.zone.set_bgcolor(color.new(neuCol, 88))
+            s.zone.set_border_color(color.new(neuCol, 60))
+    true
+
+drawSignal(core.Setup s) =>
+    if showSignals
+        bool  up = s.dir == 1
+        color c  = up ? bullCol : bearCol
+        int   x2 = bar_index + 30
+        color tpC = color.new(#4caf50, 10)
+        line.new(bar_index, s.entry, x2, s.entry, color = color.new(color.white, 20), width = 1)
+        line.new(bar_index, s.stop, x2, s.stop, color = color.new(#ff5252, 10), width = 1)
+        line.new(bar_index, s.tp1, x2, s.tp1, color = tpC, style = line.style_dotted)
+        line.new(bar_index, s.tp2, x2, s.tp2, color = tpC, style = line.style_dashed)
+        if not na(s.tp3)
+            line.new(bar_index, s.tp3, x2, s.tp3, color = tpC, style = line.style_solid)
+        label.new(bar_index, up ? low : high, (up ? "LONG " : "SHORT ") + str.tostring(s.score), style = up ? label.style_label_up : label.style_label_down, color = c, textcolor = color.white, size = size.normal, tooltip = sigText(s))
+    true
+
+rejectMark(core.Setup s) =>
+    if showRejects
+        label.new(bar_index, s.dir == 1 ? low : high, "✗", style = s.dir == 1 ? label.style_label_up : label.style_label_down, color = color.new(neuCol, 40), textcolor = color.white, size = size.tiny, tooltip = s.id + "\n" + s.reason)
+    true
+
+alertSignal(core.Setup s) =>
+    if alertSignals
+        alert("MNQ " + (s.dir == 1 ? "LONG" : "SHORT") + " | id=" + s.id + " | entry=" + px(s.entry) + (entryMethod == 3 ? " (market next bar)" : " (limit)") + " | stop=" + px(s.stop) + " | TP1=" + px(s.tp1) + " | TP2=" + px(s.tp2) + " | TP3=" + px(s.tp3) + " | risk=" + fmtN(s.riskPts) + "pt | qty=" + str.tostring(s.qty) + " | score=" + str.tostring(s.score) + "/100 (priors, not a probability) | " + core.trendTagText(s.trendTag) + " | order flow estimated", alert.freq_once_per_bar_close)
+    true
+
+// One live step of an active setup on a confirmed bar. Returns 1 on a signal.
+processSetup(core.Setup s) =>
+    int res = 0
+    int ev  = core.stepSetup(s, barAt(0), execP, true)
+    if ev == 1
+        armZone(s)
+    if ev == 2
+        int rlen = bar_index - s.touchBar + 1
+        core.FlowStats fr = classified(flowWin(0, rlen), 0, na)
+        float ep = core.entryPrice(s, close, entryMethod)
+        array<core.Pool> tg = s.dir == 1 ? highPools : lowPools
+        res := core.tryEntry(s, fr, barD, ep, atr1, tg, biasLbl, alCode, pd, eqBand, execP, bar_index, time)
+        if res == 1
+            drawSignal(s)
+    if s.stage == 2 and not na(s.zone)
+        s.zone.set_right(bar_index + 1)
+    if s.stage == 3 or s.stage == -1
+        closeZone(s)
+        if s.stage == -1
+            rejectMark(s)
+    res
+
+retire(core.Setup s, string why) =>
+    s.stage    := -1
+    s.reason   := why
+    s.doneBar  := bar_index
+    s.doneTime := time
+    closeZone(s)
+    setupHist.push(s)
+    true
+
+if barstate.isconfirmed and liqReady
+    // 1) New setups from sweeps decided on this bar. Bars between the sweep
+    //    extreme and now already closed, so they are replayed (no entries).
+    for e in resolvedNow
+        int k = bar_index - e.startBar
+        core.FlowStats fa = classified(flowWin(k + 1, ofApproach), 0, na)
+        core.FlowStats fs = classified(flowWin(0, k + 1), -e.dir, fa.imb)
+        core.Setup s = core.newSetup(e, fa, fs)
+        int back = bar_index - e.extremeBar
+        if back >= 1
+            for i = back to 1
+                if s.stage == 1 or s.stage == 2
+                    if core.stepSetup(s, barAt(i), execP, false) == 1
+                        armZone(s)
+        if e.dir == 1
+            if not na(longS)
+                retire(longS, "Replaced by a newer bullish sweep (" + e.id + ")")
+            longS := s
+        else
+            if not na(shortS)
+                retire(shortS, "Replaced by a newer bearish sweep (" + e.id + ")")
+            shortS := s
+
+    // 2) Live step of the active setups
+    if not na(longS)
+        int rl = processSetup(longS)
+        if rl == 1 and longS.id != lastSigId
+            lastSigId := longS.id
+            alertSignal(longS)
+        if longS.stage == 3 or longS.stage == -1
+            setupHist.push(longS)
+            longS := na
+    if not na(shortS)
+        int rs = processSetup(shortS)
+        if rs == 1 and shortS.id != lastSigId
+            lastSigId := shortS.id
+            alertSignal(shortS)
+        if shortS.stage == 3 or shortS.stage == -1
+            setupHist.push(shortS)
+            shortS := na
+    while setupHist.size() > 100
+        setupHist.shift()
+
+// Rolling flow (dashboard) and impact baseline: percentile first, then store (no lookahead).
+if barstate.isconfirmed
+    core.FlowStats rf = classified(flowWin(0, ofApproach), 0, na)
+    rollF := rf
+    core.impactInsert(impB, bucket, rf.impact)
 
 // ═══════════════════════════════ POOL DRAWING (last bar only) ═════════════
 var array<line>  poolLines  = array.new<line>()
@@ -399,6 +639,8 @@ plot(rvolSamples, "RVOL sessions used", display = display.data_window)
 plot(atrPrev,  "ATR 1m (previous bar)", display = display.data_window)
 plot(minPen,   "Min penetration (pt)", display = display.data_window)
 plot(eqTol,    "Equal H/L tolerance (pt)", display = display.data_window)
+plot(na(rollF) ? na : rollF.imb, "Flow I, rolling (est.)", display = display.data_window)
+plot(barD,     "Bar delta (est.)", display = display.data_window)
 plot(showRange ? h30.swingHigh : na, "30M range high", color = color.new(neuCol, 40), style = plot.style_stepline)
 plot(showRange ? h30.swingLow  : na, "30M range low",  color = color.new(neuCol, 40), style = plot.style_stepline)
 
@@ -410,7 +652,7 @@ tablePos = switch tablePosIn
     "Middle right" => position.middle_right
     => position.top_right
 
-var table T = showTable ? table.new(tablePos, 5, 17, bgcolor = color.new(#131722, 5), border_color = color.new(#2a2e39, 0), border_width = 1, frame_color = color.new(#434651, 0), frame_width = 1) : na
+var table T = showTable ? table.new(tablePos, compactDash ? 1 : 5, compactDash ? 8 : 23, bgcolor = color.new(#131722, 5), border_color = color.new(#2a2e39, 0), border_width = 1, frame_color = color.new(#434651, 0), frame_width = 1) : na
 
 cell(int c, int r, string txt, color tc = color.white, color bg = na, string tip = "", string ha = text.align_left) =>
     table.cell(T, c, r, txt, text_color = tc, bgcolor = bg, text_size = size.small, text_halign = ha, tooltip = tip)
@@ -441,6 +683,16 @@ lastOf(int dir) =>
                 break
     res
 
+lastSetup(int stage) =>
+    core.Setup res = na
+    if setupHist.size() > 0
+        for i = setupHist.size() - 1 to 0
+            core.Setup s = setupHist.get(i)
+            if s.stage == stage
+                res := s
+                break
+    res
+
 sweepRow(int r, string name, int dir) =>
     core.SweepEvent e = lastOf(dir)
     color c = na(e) ? neuCol : e.cls == 1 ? dirCol(dir) : e.cls == 2 ? color.new(dirCol(dir), 40) : neuCol
@@ -450,8 +702,26 @@ sweepRow(int r, string name, int dir) =>
     else
         cell(1, r, core.sweepClassShort(e.cls) + " · " + e.pools + " · " + fmtT(e.resolvedTime) + " · RVOL " + fmtN(e.rvolMax) + " · " + core.trendTagText(e.trendTag), c, na, e.reason + "\nID " + e.id)
 
-if not na(T) and barstate.isfirst
-    for r = 0 to 16
+setupLine(core.Setup s) =>
+    string t = "waiting for a valid sweep"
+    if not na(s)
+        if s.stage == 1
+            t := "sweep " + s.sw.pools + " ✓ → needs MSS (" + str.tostring(math.max(0, mssWindow - (bar_index - s.sweepBar))) + " bars left)"
+        else if s.stage == 2
+            t := "FVG " + px(s.fvgBot) + "–" + px(s.fvgTop) + " armed · " + str.tostring(math.max(0, fvgExpiry - (bar_index - s.fvgBar))) + " bars left" + (na(s.touchBar) ? "" : " · retesting") + (s.lastCheck == "" ? "" : " · flow check ✗")
+    t
+
+setupTip(core.Setup s) =>
+    na(s) ? "" : s.id + "\nSweep: " + s.sw.reason + (s.lastCheck == "" ? "" : "\n" + s.lastCheck)
+
+sigLine(core.Setup s) =>
+    na(s) ? "none yet" : (s.dir == 1 ? "LONG " : "SHORT ") + fmtT(s.doneTime) + " · E " + px(s.entry) + " · SL " + px(s.stop) + " · TP1 " + px(s.tp1) + " · TP2 " + px(s.tp2) + " · " + str.tostring(s.qty) + " ct · " + str.tostring(s.score) + "/100 · " + core.trendTagText(s.trendTag)
+
+rejLine(core.Setup s) =>
+    na(s) ? "none" : (s.dir == 1 ? "Long " : "Short ") + fmtT(s.doneTime) + ": " + str.split(s.reason, "\n").get(0)
+
+if not na(T) and barstate.isfirst and not compactDash
+    for r = 0 to 22
         for c = 0 to 4
             table.cell(T, c, r, "")
     table.merge_cells(T, 0, 0, 4, 0)    // title
@@ -463,42 +733,71 @@ if not na(T) and barstate.isfirst
     table.merge_cells(T, 0, 10, 4, 10)  // liquidity header
     for r = 11 to 15
         table.merge_cells(T, 1, r, 4, r)
-    table.merge_cells(T, 0, 16, 4, 16)  // footer
+    table.merge_cells(T, 0, 16, 4, 16)  // execution header
+    for r = 17 to 21
+        table.merge_cells(T, 1, r, 4, r)
+    table.merge_cells(T, 0, 22, 4, 22)  // footer
 
 if not na(T) and barstate.islast
-    string warn = syminfo.root != "MNQ" ? "  ⚠ not MNQ" : ""
-    cell(0, 0, "MNQ ENGINE · Phase 3" + warn, color.white, color.new(#2962ff, 60), "", text.align_center)
-    color hc = color.new(color.white, 45)
-    cell(0, 1, "TF", hc)
-    cell(1, 1, "b", hc, na, "", text.align_right)
-    cell(2, 1, "Bias", hc)
-    cell(3, 1, "Structure", hc)
-    cell(4, 1, "HTF bar closed", hc)
-    tfRow(2, "4H",  h4,  c4)
-    tfRow(3, "1H",  h1,  c1)
-    tfRow(4, "30M", h30, c30)
-    color lc = dirCol(biasLbl)
-    cell(0, 5, "Combined", color.white)
-    cell(1, 5, fmtS(B), lc, color.new(lc, 80), "B = " + str.tostring(w4) + "·b4H + " + str.tostring(w1) + "·b1H + " + str.tostring(w30) + "·b30M (normalised)", text.align_right)
-    cell(2, 5, na(B) ? "warming up" : core.biasLabelText(biasLbl), lc, color.new(lc, 80))
-    cell(0, 6, "Alignment", color.white)
-    cell(1, 6, core.alignmentText(alCode, alDir) + "   (4H " + arrowOf(c4) + " · 1H " + arrowOf(c1) + " · 30M " + arrowOf(c30) + ")", dirCol(alDir))
-    cell(0, 7, "Setup tag", color.white)
-    cell(1, 7, "Long → " + core.trendTagText(tagLong) + "   ·   Short → " + core.trendTagText(tagShort), color.new(color.white, 15), na, "Information only. Longs and shorts can trigger in any bias. Alignment adds score points only for with-trend setups (Phase 6).")
-    cell(0, 8, "Prem/Disc", color.white)
-    cell(1, 8, na(pd) ? "n/a" : str.tostring(pd * 100, "0") + "%", pd > 0.5 + eqBand ? bearCol : pd < 0.5 - eqBand ? bullCol : neuCol, na, "", text.align_right)
-    cell(2, 8, core.pdZoneText(pd, eqBand) + " · 30M range " + str.tostring(h30.swingLow, format.mintick) + " – " + str.tostring(h30.swingHigh, format.mintick), color.new(color.white, 25), na, "p = (close − last 30M swing low) / (last 30M swing high − last 30M swing low). Display only.")
-    bool okAll = laViol == 0 and ibViol == 0
-    cell(0, 9, "Checks", color.white)
-    cell(1, 9, "No-lookahead: " + (laViol == 0 ? "OK" : str.tostring(laViol) + " ✗") + "   ·   Intrabar changes: " + (ibViol == 0 ? "OK" : str.tostring(ibViol) + " ✗"), okAll ? bullCol : bearCol, na, "No-lookahead: counts 1m bars that opened before the close of any HTF bar they use (4H, 1H, 30M, 5M, D, W). Intrabar changes: counts bias changes while the source HTF bar stayed the same. Both must stay 0.")
-    cell(0, 10, "LIQUIDITY" + (liqReady ? "" : " · warming up (waits for the first full CME day on the chart)"), color.white, color.new(#2962ff, 80), "", text.align_center)
-    cell(0, 11, "Above", color.white)
-    cell(1, 11, poolsText(highPools), bearCol, na, str.tostring(highPools.size()) + " active high pools (incl. plain swings)")
-    cell(0, 12, "Below", color.white)
-    cell(1, 12, poolsText(lowPools), bullCol, na, str.tostring(lowPools.size()) + " active low pools (incl. plain swings)")
-    sweepRow(13, "Bull event", 1)
-    sweepRow(14, "Bear event", -1)
-    cell(0, 15, "RVOL", color.white)
-    string rvTxt = na(rvolNow) ? "n/a · baseline " + str.tostring(rvolSamples) + " of " + str.tostring(rvolMinSamples) + " sessions needed" : fmtN(rvolNow) + " · " + str.tostring(rvolSamples) + "/" + str.tostring(rvolDays) + " sessions · last closed bar"
-    cell(1, 15, rvTxt, color.new(color.white, 15), na, "Real exchange volume of the last closed 1m bar ÷ median volume of the same NY minute over previous sessions.")
-    cell(0, 16, "Bias & liquidity are information, not entries · times in " + tz, color.new(color.white, 50), na, "", text.align_center)
+    bool   okAll  = laViol == 0 and ibViol == 0
+    color  lc     = dirCol(biasLbl)
+    core.Setup lastSig = lastSetup(3)
+    core.Setup lastRej = lastSetup(-1)
+    string checks = "No-lookahead " + (laViol == 0 ? "OK" : str.tostring(laViol) + " ✗") + " · Intrabar " + (ibViol == 0 ? "OK" : str.tostring(ibViol) + " ✗")
+    string flowT  = "Flow " + core.flowSummary(rollF) + " · last " + str.tostring(ofApproach) + " bars"
+    string flowTip = "ESTIMATED from bar ranges (Tier C): buy share = (close − low) / (high − low). Not real bid/ask delta."
+    if compactDash
+        string warn = syminfo.root != "MNQ" ? " ⚠ not MNQ" : ""
+        cell(0, 0, "MNQ · " + (na(B) ? "bias warming up" : core.biasLabelText(biasLbl) + " (" + core.alignmentText(alCode, alDir) + ") · B " + fmtS(B)) + warn, lc, color.new(lc, 80), "4H " + fmtS(h4.bias) + " · 1H " + fmtS(h1.bias) + " · 30M " + fmtS(h30.bias) + "\nHTF bias is information, not a filter.")
+        cell(0, 1, "Long → " + core.trendTagText(tagLong) + " · Short → " + core.trendTagText(tagShort) + " · " + core.pdZoneText(pd, eqBand), color.new(color.white, 15))
+        cell(0, 2, flowT, dirCol(na(rollF) ? 0 : rollF.state >= 2 ? 1 : rollF.state <= -2 ? -1 : 0), na, flowTip)
+        cell(0, 3, "Long: " + setupLine(longS), na(longS) ? neuCol : bullCol, na, setupTip(longS))
+        cell(0, 4, "Short: " + setupLine(shortS), na(shortS) ? neuCol : bearCol, na, setupTip(shortS))
+        cell(0, 5, "Last signal: " + sigLine(lastSig), na(lastSig) ? neuCol : dirCol(lastSig.dir), na, na(lastSig) ? "" : sigText(lastSig))
+        cell(0, 6, "Last reject: " + rejLine(lastRej), neuCol, na, na(lastRej) ? "" : lastRej.id + "\n" + lastRej.reason)
+        cell(0, 7, checks + " · RVOL " + str.tostring(rvolSamples) + "/" + str.tostring(rvolDays) + " sessions" + (liqReady ? "" : " · liquidity warming up") + " · score ≠ probability", okAll ? color.new(color.white, 40) : bearCol)
+    else
+        string warn = syminfo.root != "MNQ" ? "  ⚠ not MNQ" : ""
+        cell(0, 0, "MNQ ENGINE · Phase 6" + warn, color.white, color.new(#2962ff, 60), "", text.align_center)
+        color hc = color.new(color.white, 45)
+        cell(0, 1, "TF", hc)
+        cell(1, 1, "b", hc, na, "", text.align_right)
+        cell(2, 1, "Bias", hc)
+        cell(3, 1, "Structure", hc)
+        cell(4, 1, "HTF bar closed", hc)
+        tfRow(2, "4H",  h4,  c4)
+        tfRow(3, "1H",  h1,  c1)
+        tfRow(4, "30M", h30, c30)
+        cell(0, 5, "Combined", color.white)
+        cell(1, 5, fmtS(B), lc, color.new(lc, 80), "B = " + str.tostring(w4) + "·b4H + " + str.tostring(w1) + "·b1H + " + str.tostring(w30) + "·b30M (normalised)", text.align_right)
+        cell(2, 5, na(B) ? "warming up" : core.biasLabelText(biasLbl), lc, color.new(lc, 80))
+        cell(0, 6, "Alignment", color.white)
+        cell(1, 6, core.alignmentText(alCode, alDir) + "   (4H " + arrowOf(c4) + " · 1H " + arrowOf(c1) + " · 30M " + arrowOf(c30) + ")", dirCol(alDir))
+        cell(0, 7, "Setup tag", color.white)
+        cell(1, 7, "Long → " + core.trendTagText(tagLong) + "   ·   Short → " + core.trendTagText(tagShort), color.new(color.white, 15), na, "Information only. Longs and shorts can trigger in any bias. Alignment adds score points only for with-trend setups.")
+        cell(0, 8, "Prem/Disc", color.white)
+        cell(1, 8, na(pd) ? "n/a" : str.tostring(pd * 100, "0") + "%", pd > 0.5 + eqBand ? bearCol : pd < 0.5 - eqBand ? bullCol : neuCol, na, "", text.align_right)
+        cell(2, 8, core.pdZoneText(pd, eqBand) + " · 30M range " + str.tostring(h30.swingLow, format.mintick) + " – " + str.tostring(h30.swingHigh, format.mintick), color.new(color.white, 25), na, "p = (close − last 30M swing low) / (last 30M swing high − last 30M swing low). Display only.")
+        cell(0, 9, "Checks", color.white)
+        cell(1, 9, checks, okAll ? bullCol : bearCol, na, "No-lookahead: 1m bars that opened before the close of any HTF bar they use. Intrabar: bias changes while the source HTF bar stayed the same. Both must stay 0.")
+        cell(0, 10, "LIQUIDITY" + (liqReady ? "" : " · warming up (waits for the first full CME day on the chart)"), color.white, color.new(#2962ff, 80), "", text.align_center)
+        cell(0, 11, "Above", color.white)
+        cell(1, 11, poolsText(highPools), bearCol, na, str.tostring(highPools.size()) + " active high pools (incl. plain swings)")
+        cell(0, 12, "Below", color.white)
+        cell(1, 12, poolsText(lowPools), bullCol, na, str.tostring(lowPools.size()) + " active low pools (incl. plain swings)")
+        sweepRow(13, "Bull event", 1)
+        sweepRow(14, "Bear event", -1)
+        cell(0, 15, "RVOL", color.white)
+        cell(1, 15, na(rvolNow) ? "n/a · baseline " + str.tostring(rvolSamples) + " of " + str.tostring(rvolMinSamples) + " sessions needed" : fmtN(rvolNow) + " · " + str.tostring(rvolSamples) + "/" + str.tostring(rvolDays) + " sessions · last closed bar", color.new(color.white, 15))
+        cell(0, 16, "EXECUTION", color.white, color.new(#2962ff, 80), "", text.align_center)
+        cell(0, 17, "Flow", color.white)
+        cell(1, 17, flowT, color.new(color.white, 15), na, flowTip)
+        cell(0, 18, "Long setup", color.white)
+        cell(1, 18, setupLine(longS), na(longS) ? neuCol : bullCol, na, setupTip(longS))
+        cell(0, 19, "Short setup", color.white)
+        cell(1, 19, setupLine(shortS), na(shortS) ? neuCol : bearCol, na, setupTip(shortS))
+        cell(0, 20, "Last signal", color.white)
+        cell(1, 20, sigLine(lastSig), na(lastSig) ? neuCol : dirCol(lastSig.dir), na, na(lastSig) ? "" : sigText(lastSig))
+        cell(0, 21, "Last reject", color.white)
+        cell(1, 21, rejLine(lastRej), neuCol, na, na(lastRej) ? "" : lastRej.id + "\n" + lastRej.reason)
+        cell(0, 22, "Information, not advice · score is a prior, not a win probability · flow is estimated · times in " + tz, color.new(color.white, 50), na, "", text.align_center)
