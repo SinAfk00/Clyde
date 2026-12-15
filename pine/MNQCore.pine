@@ -1032,6 +1032,7 @@ export flowSummary(FlowStats f) =>
 // @field riskUsd $ risk per trade for sizing.
 // @field maxQty Contract cap.
 // @field minScore Min score to signal.
+// @field requireFlow Require the order-flow entry check (false = ablation test).
 export type ExecParams
     float dispBodyAtr
     float dispBodyPct
@@ -1052,6 +1053,7 @@ export type ExecParams
     float riskUsd
     int   maxQty
     int   minScore
+    bool  requireFlow = true
 
 // @type The values of one confirmed 1m bar that the execution engine needs.
 // @field bi Bar index.
@@ -1384,7 +1386,7 @@ export tryEntry(Setup s, FlowStats fr, float sigDelta, float entryPx, float atr,
     bool dOk   = not na(sigDelta) and (d == 1 ? sigDelta > 0 : sigDelta < 0)
     s.fRetest  := fr
     string flowTxt = "retest I " + fmtPt(fr.imb) + " (need " + (d == 1 ? "≥ " + fmtPt(p.retestImbMin) : "≤ " + fmtPt(-p.retestImbMin)) + ") " + (imbOk ? "✓" : "✗") + " · signal-bar delta " + str.tostring(sigDelta, "0") + " (need " + (d == 1 ? "> 0" : "< 0") + ") " + (dOk ? "✓" : "✗")
-    if not (imbOk and dOk)
+    if p.requireFlow and not (imbOk and dOk)
         if p.entryMethod == 3
             s.lastCheck := "Order-flow check failed (est.): " + flowTxt
         else

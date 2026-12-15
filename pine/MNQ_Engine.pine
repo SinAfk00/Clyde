@@ -89,6 +89,7 @@ int    fvgMinTicks = input.int(2, "FVG min size: ticks", minval = 0, group = G_E
 float  fvgMinAtr   = input.float(0.25, "or x × ATR (larger wins)", minval = 0.0, step = 0.05, group = G_EX, inline = "fvg")
 int    fvgExpiry   = input.int(60, "FVG expires after N bars", minval = 1, maxval = 250, group = G_EX)
 int    fvgGrace    = input.int(2, "FVG may complete up to N bars after the MSS", minval = 0, maxval = 5, group = G_EX)
+bool   requireFlow = input.bool(true, "Require the order-flow entry check", group = G_EX, tooltip = "Turn off only to test how much the estimated order-flow check adds (ablation).")
 string entryIn     = input.string("E3 next-bar market", "Entry method", options = ["E3 next-bar market", "E1 FVG edge", "E2 FVG 50%"], group = G_EX)
 
 string G_RK = "Risk & score"
@@ -428,7 +429,7 @@ max_bars_back(fvgUp, 300)
 max_bars_back(fvgDn, 300)
 
 var core.FlowParams flowP = core.FlowParams.new(ofDomImb, ofDomRvol, ofAbsImb, ofAbsVol, ofAbsImpact, ofExhShift)
-var core.ExecParams execP = core.ExecParams.new(dispBodyAtr, dispBodyPct, mssWindow, fvgMinTicks, fvgMinAtr, fvgExpiry, fvgGrace, entryMethod, retestImbMin, stopAnchor, stopTicks, stopAtr, maxRAtr, minRAtr, tp2MinR, pointValue, riskUsd, maxQty, minScore)
+var core.ExecParams execP = core.ExecParams.new(dispBodyAtr, dispBodyPct, mssWindow, fvgMinTicks, fvgMinAtr, fvgExpiry, fvgGrace, entryMethod, retestImbMin, stopAnchor, stopTicks, stopAtr, maxRAtr, minRAtr, tp2MinR, pointValue, riskUsd, maxQty, minScore, requireFlow)
 var core.ImpactBase impB  = core.newImpactBase(impactDepth)
 var core.Setup longS  = na
 var core.Setup shortS = na
@@ -527,6 +528,8 @@ retire(core.Setup s, string why) =>
     setupHist.push(s)
     true
 
+array<core.Setup> signalsNow = array.new<core.Setup>()   // setups that signalled on this bar (the strategy build reads it)
+
 if barstate.isconfirmed and liqReady
     // 1) New setups from sweeps decided on this bar. Bars between the sweep
     //    extreme and now already closed, so they are replayed (no entries).
@@ -555,6 +558,7 @@ if barstate.isconfirmed and liqReady
         int rl = processSetup(longS)
         if rl == 1 and longS.id != lastSigId
             lastSigId := longS.id
+            signalsNow.push(longS)
             alertSignal(longS)
         if longS.stage == 3 or longS.stage == -1
             setupHist.push(longS)
@@ -563,6 +567,7 @@ if barstate.isconfirmed and liqReady
         int rs = processSetup(shortS)
         if rs == 1 and shortS.id != lastSigId
             lastSigId := shortS.id
+            signalsNow.push(shortS)
             alertSignal(shortS)
         if shortS.stage == 3 or shortS.stage == -1
             setupHist.push(shortS)

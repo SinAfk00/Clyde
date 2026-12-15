@@ -1034,6 +1034,7 @@ flowSummary(FlowStats f) =>
 // @field riskUsd $ risk per trade for sizing.
 // @field maxQty Contract cap.
 // @field minScore Min score to signal.
+// @field requireFlow Require the order-flow entry check (false = ablation test).
 type ExecParams
     float dispBodyAtr
     float dispBodyPct
@@ -1054,6 +1055,7 @@ type ExecParams
     float riskUsd
     int   maxQty
     int   minScore
+    bool  requireFlow = true
 
 // @type The values of one confirmed 1m bar that the execution engine needs.
 // @field bi Bar index.
@@ -1386,7 +1388,7 @@ tryEntry(Setup s, FlowStats fr, float sigDelta, float entryPx, float atr, array<
     bool dOk   = not na(sigDelta) and (d == 1 ? sigDelta > 0 : sigDelta < 0)
     s.fRetest  := fr
     string flowTxt = "retest I " + fmtPt(fr.imb) + " (need " + (d == 1 ? "≥ " + fmtPt(p.retestImbMin) : "≤ " + fmtPt(-p.retestImbMin)) + ") " + (imbOk ? "✓" : "✗") + " · signal-bar delta " + str.tostring(sigDelta, "0") + " (need " + (d == 1 ? "> 0" : "< 0") + ") " + (dOk ? "✓" : "✗")
-    if not (imbOk and dOk)
+    if p.requireFlow and not (imbOk and dOk)
         if p.entryMethod == 3
             s.lastCheck := "Order-flow check failed (est.): " + flowTxt
         else
@@ -1518,6 +1520,7 @@ int    fvgMinTicks = input.int(2, "FVG min size: ticks", minval = 0, group = G_E
 float  fvgMinAtr   = input.float(0.25, "or x × ATR (larger wins)", minval = 0.0, step = 0.05, group = G_EX, inline = "fvg")
 int    fvgExpiry   = input.int(60, "FVG expires after N bars", minval = 1, maxval = 250, group = G_EX)
 int    fvgGrace    = input.int(2, "FVG may complete up to N bars after the MSS", minval = 0, maxval = 5, group = G_EX)
+bool   requireFlow = input.bool(true, "Require the order-flow entry check", group = G_EX, tooltip = "Turn off only to test how much the estimated order-flow check adds (ablation).")
 string entryIn     = input.string("E3 next-bar market", "Entry method", options = ["E3 next-bar market", "E1 FVG edge", "E2 FVG 50%"], group = G_EX)
 
 string G_RK = "Risk & score"
@@ -1857,7 +1860,7 @@ max_bars_back(fvgUp, 300)
 max_bars_back(fvgDn, 300)
 
 var FlowParams flowP = FlowParams.new(ofDomImb, ofDomRvol, ofAbsImb, ofAbsVol, ofAbsImpact, ofExhShift)
-var ExecParams execP = ExecParams.new(dispBodyAtr, dispBodyPct, mssWindow, fvgMinTicks, fvgMinAtr, fvgExpiry, fvgGrace, entryMethod, retestImbMin, stopAnchor, stopTicks, stopAtr, maxRAtr, minRAtr, tp2MinR, pointValue, riskUsd, maxQty, minScore)
+var ExecParams execP = ExecParams.new(dispBodyAtr, dispBodyPct, mssWindow, fvgMinTicks, fvgMinAtr, fvgExpiry, fvgGrace, entryMethod, retestImbMin, stopAnchor, stopTicks, stopAtr, maxRAtr, minRAtr, tp2MinR, pointValue, riskUsd, maxQty, minScore, requireFlow)
 var ImpactBase impB  = newImpactBase(impactDepth)
 var Setup longS  = na
 var Setup shortS = na
@@ -1956,6 +1959,8 @@ retire(Setup s, string why) =>
     setupHist.push(s)
     true
 
+array<Setup> signalsNow = array.new<Setup>()   // setups that signalled on this bar (the strategy build reads it)
+
 if barstate.isconfirmed and liqReady
     // 1) New setups from sweeps decided on this bar. Bars between the sweep
     //    extreme and now already closed, so they are replayed (no entries).
@@ -1984,6 +1989,7 @@ if barstate.isconfirmed and liqReady
         int rl = processSetup(longS)
         if rl == 1 and longS.id != lastSigId
             lastSigId := longS.id
+            signalsNow.push(longS)
             alertSignal(longS)
         if longS.stage == 3 or longS.stage == -1
             setupHist.push(longS)
@@ -1992,6 +1998,7 @@ if barstate.isconfirmed and liqReady
         int rs = processSetup(shortS)
         if rs == 1 and shortS.id != lastSigId
             lastSigId := shortS.id
+            signalsNow.push(shortS)
             alertSignal(shortS)
         if shortS.stage == 3 or shortS.stage == -1
             setupHist.push(shortS)
