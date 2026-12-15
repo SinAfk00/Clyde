@@ -68,7 +68,7 @@ strat = "\n".join(strat) + "\n" + appendix
 
 strat_single = "\n".join(inline(strat.split("\n")))
 strat_single = strat_single.replace('strategy("MNQ Strategy · v2 (backtest, legacy switch)", shorttitle = "MNQ BT"',
-                                    'strategy("MNQ Strategy · Phase 7 (single file · backtest)", shorttitle = "MNQ BT 1F"', 1)
+                                    'strategy("MNQ Strategy · v2 (single file · backtest, legacy switch)", shorttitle = "MNQ BT 1F"', 1)
 check(strat_single)
 (root / "pine/MNQ_Strategy_SingleFile.pine").write_text(strat_single)
 for f in ["MNQ_Engine_SingleFile", "MNQ_Strategy", "MNQ_Strategy_SingleFile"]:
