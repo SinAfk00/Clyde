@@ -1,13 +1,62 @@
 //@version=6
-strategy("MNQ Strategy · Phase 7 (backtest)", shorttitle = "MNQ BT", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 100, initial_capital = 10000, currency = currency.USD, pyramiding = 0, default_qty_type = strategy.fixed, default_qty_value = 1, commission_type = strategy.commission.cash_per_contract, commission_value = 0.62, slippage = 1, process_orders_on_close = false, calc_on_every_tick = false)
+strategy("MNQ Strategy · v2 (backtest, legacy switch)", shorttitle = "MNQ BT", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 100, initial_capital = 10000, currency = currency.USD, pyramiding = 0, default_qty_type = strategy.fixed, default_qty_value = 1, commission_type = strategy.commission.cash_per_contract, commission_value = 0.62, slippage = 1, process_orders_on_close = false, calc_on_every_tick = false)
 
 // ▼▼▼ Replace YOUR_USERNAME with your TradingView username, and 3 with the library version you published. ▼▼▼
-import YOUR_USERNAME/MNQCore/3 as core
+import YOUR_USERNAME/MNQCore/4 as core
 
 // ═══════════════════════════════ INPUTS: PHASE 2 ══════════════════════════
 string G_GUARD = "Chart guard"
 bool   allowOtherSymbol = input.bool(false, "Allow a non-MNQ symbol (testing only)", group = G_GUARD)
 bool   allowView        = false   // backtest: 1m only (signals and fills exist only on a 1m chart)
+
+// ═══════════════════════════════ INPUTS: V2 ENTRY ENGINE ══════════════════
+string G_ENG = "Entries (v2)"
+string engineIn   = input.string("v2 · three entry models", "Engine", options = ["v2 · three entry models", "Legacy (v1)"], group = G_ENG, tooltip = "v2: EARLY, CONFIRMED and CONTINUATION entries with A+/A/B grades. Legacy: the previous sweep → MSS → FVG retest logic, unchanged (use it in the strategy to compare old vs new on the same chart).")
+bool   useEarly   = input.bool(true, "EARLY", group = G_ENG, inline = "mdl")
+bool   useConf    = input.bool(true, "CONFIRMED", group = G_ENG, inline = "mdl")
+bool   useCont    = input.bool(true, "CONTINUATION", group = G_ENG, inline = "mdl")
+string minGradeIn = input.string("B", "Show signals graded at least", options = ["B", "A", "A+"], group = G_ENG, tooltip = "B = early or developing setup with more risk. A = good tradable setup. A+ = strongest confluence. Grades come from a weighted score (priors, not a win probability).")
+bool   sessFilter = input.bool(true, "Signal only inside these hours", group = G_ENG, inline = "ss")
+string sigSess    = input.session("0930-1600", "", group = G_ENG, inline = "ss", tooltip = "New York time. Setups still build outside the window; only the signal is held back. Legacy ignores this.")
+bool   oneAtATime = input.bool(true, "One trade at a time", group = G_ENG, tooltip = "No new signal while the last one is open (until its stop, TP2 or time-out). The strategy trades the same way.")
+int    maxTradeBars = input.int(60, "Open signal times out after N bars", minval = 5, maxval = 500, group = G_ENG)
+
+string G_V2S = "v2 · sweep & EARLY"
+float  v2StrongDepth = input.float(1.0, "Strong sweep: depth ≤ x × session ATR", minval = 0.1, step = 0.05, group = G_V2S, tooltip = "Session ATR = max(14-bar ATR, median range of this minute over past sessions). The open and news bars are no longer 'too deep' against a quiet pre-open ATR.")
+float  v2MaxDepth    = input.float(1.75, "Acceptable sweep: depth ≤ x × session ATR", minval = 0.1, step = 0.05, group = G_V2S)
+int    v2StrongRecl  = input.int(3, "Strong sweep: reclaim within N bars", minval = 0, maxval = 10, group = G_V2S)
+int    v2MaxRecl     = input.int(8, "Acceptable sweep: reclaim within N bars", minval = 1, maxval = 10, group = G_V2S, tooltip = "Must stay ≤ 'Failed breakout: reclaim within N bars' (10).")
+int    earlyWindow   = input.int(3, "EARLY: trigger within N bars of the reclaim", minval = 0, maxval = 10, group = G_V2S)
+float  earlyBody     = input.float(0.5, "EARLY micro-break bar: body ≥ x × session ATR", minval = 0.0, step = 0.05, group = G_V2S, tooltip = "A close beyond the previous bar's high (low for shorts) with this body. Alternatives: a rejection bar (wick share below) or a displacement candle.")
+float  earlyWick     = input.float(0.5, "EARLY rejection bar: wick ≥ share of range", minval = 0.1, maxval = 1.0, step = 0.05, group = G_V2S)
+int    earlyPenalty  = input.int(10, "EARLY score penalty (structure not confirmed)", minval = 0, maxval = 50, group = G_V2S)
+int    localMax      = input.int(3, "Local swing pools per side (pivot L = MSS length)", minval = 0, maxval = 10, group = G_V2S)
+int    localAge      = input.int(60, "Local swing pool max age (bars)", minval = 5, maxval = 500, group = G_V2S)
+string sessON        = input.session("1800-0930", "Overnight high / low window", group = G_V2S)
+
+string G_V2C = "v2 · CONFIRMED"
+float  momBody      = input.float(0.8, "Enter at the MSS close if its body ≥ x × session ATR", minval = 0.0, step = 0.05, group = G_V2C, tooltip = "Otherwise wait for a retest of the FVG, IFVG or the broken MSS level. MSS window, FVG size and stop buffer come from the Execution and Risk groups.")
+int    retestExpiry = input.int(30, "Retest must come within N bars of the MSS", minval = 1, maxval = 200, group = G_V2C)
+
+string G_V2T = "v2 · CONTINUATION & market state"
+string vwapMode    = input.string("RTH (09:30)", "VWAP anchor", options = ["RTH (09:30)", "Globex (18:00)"], group = G_V2T)
+bool   showVwap    = input.bool(true, "Plot VWAP", group = G_V2T)
+float  vwTolAtr    = input.float(0.15, "VWAP touch tolerance: x × session ATR", minval = 0.0, step = 0.05, group = G_V2T)
+float  pbMinAtr    = input.float(0.8, "Pullback depth ≥ x × session ATR", minval = 0.0, step = 0.1, group = G_V2T, tooltip = "From the highest high of the last 20 bars (lowest low for shorts). Stops a sideways drift at VWAP from counting as a pullback.")
+float  contBody    = input.float(0.3, "Resumption bar: body ≥ x × session ATR", minval = 0.0, step = 0.05, group = G_V2T)
+int    pbWindow    = input.int(8, "Resumption within N bars of the zone touch", minval = 1, maxval = 30, group = G_V2T)
+int    contCooldown = input.int(5, "Bars between continuation signals (same side)", minval = 0, maxval = 60, group = G_V2T)
+int    erLen       = input.int(30, "Market state: efficiency ratio length (1m bars)", minval = 5, maxval = 200, group = G_V2T)
+float  erTrend     = input.float(0.30, "Trending when efficiency ratio ≥", minval = 0.05, maxval = 1.0, step = 0.05, group = G_V2T, tooltip = "ER = |net move| / sum of bar-to-bar moves. Near 1 = clean trend, near 0 = chop.")
+
+string G_V2R = "v2 · risk, targets & grades"
+float  v2MinRAtr = input.float(0.4, "Skip if risk < x × ATR (stop inside the noise)", minval = 0.0, step = 0.05, group = G_V2R)
+float  tp1R      = input.float(1.5, "TP1 (R)", minval = 0.5, step = 0.25, group = G_V2R, tooltip = "Or the nearest pool if it lies between TP1 and TP2 R.")
+float  tp2R      = input.float(2.0, "TP2: nearest pool at least x R (else x R)", minval = 1.0, step = 0.25, group = G_V2R)
+float  minRoomR  = input.float(1.5, "No signal if the nearest opposing pool is closer than x R", minval = 0.0, step = 0.25, group = G_V2R)
+int    scoreB    = input.int(45, "Grade B from score", minval = 0, maxval = 100, group = G_V2R, inline = "gr")
+int    scoreA    = input.int(60, "A from", minval = 0, maxval = 100, group = G_V2R, inline = "gr")
+int    scoreAp   = input.int(75, "A+ from", minval = 0, maxval = 100, group = G_V2R, inline = "gr")
 
 string G_STR = "HTF structure (each HTF)"
 int    pivotLen    = input.int(3, "Swing pivot length L", minval = 1, maxval = 10, group = G_STR)
@@ -106,11 +155,13 @@ float  pointValue = input.float(2.0, "$ per point per contract (MNQ = 2)", minva
 int    minScore   = input.int(50, "Min score to signal (priors, not a probability)", minval = 0, maxval = 100, group = G_RK)
 int    entryMethod = 3   // backtest: E3 only (a limit fill cannot be confirmed by a bar-close check without lookahead)
 int    stopAnchor  = stopIn == "FVG far edge" ? 2 : 1
+bool   v2          = engineIn != "Legacy (v1)"
+int    minGrade    = minGradeIn == "A+" ? 3 : minGradeIn == "A" ? 2 : 1
 
 // ═══════════════════════════════ INPUTS: DISPLAY ══════════════════════════
 string G_D = "Display"
 bool   showTable  = input.bool(true, "Show dashboard", group = G_D)
-bool   compactDash = input.bool(true, "Compact dashboard (phone)", group = G_D)
+string boardMode  = input.string("Simple", "Board", options = ["Simple", "Detailed"], group = G_D, tooltip = "Simple: what you need for entries. Detailed adds the HTF numbers, estimated flow and the self-checks.")
 string tablePosIn = input.string("Top right", "Dashboard position", options = ["Top right", "Top left", "Bottom right", "Bottom left", "Middle right"], group = G_D)
 string tz         = input.string("America/New_York", "Display timezone", group = G_D)
 string markerMode = input.string("None", "HTF BOS / CHoCH markers", options = ["None", "4H", "4H + 1H", "All"], group = G_D)
@@ -140,6 +191,8 @@ string bndTf      = input.string("Off", "Show HTF bar boundaries", options = ["O
 bool   logUpdates = input.bool(false, "Log every HTF update to Pine Logs", group = G_X)
 bool   logLiq     = input.bool(false, "Log liquidity pools & events to Pine Logs", group = G_X)
 
+var core.V2Params v2P = core.V2Params.new(strongDepth = v2StrongDepth, maxDepth = v2MaxDepth, strongReclaim = v2StrongRecl, maxReclaim = v2MaxRecl, wickMin = wickMin, earlyWindow = earlyWindow, earlyBody = earlyBody, earlyWick = earlyWick, earlyPenalty = earlyPenalty, mssWindow = mssWindow, momBody = momBody, retestExpiry = retestExpiry, fvgMinTicks = fvgMinTicks, fvgMinAtr = fvgMinAtr, stopTicks = stopTicks, stopAtr = stopAtr, minRAtr = v2MinRAtr, maxRAtr = maxRAtr, tp1R = tp1R, tp2R = tp2R, minRoomR = minRoomR, pointValue = pointValue, riskUsd = riskUsd, maxQty = maxQty, scoreB = scoreB, scoreA = scoreA, scoreAp = scoreAp, pbMinAtr = pbMinAtr, contBody = contBody, pbWindow = pbWindow, contCooldown = contCooldown)
+
 // ═══════════════════════════════ CHART GUARD ══════════════════════════════
 // 1m chart: full engine. Above 1m: view-only mode (HTF bias + liquidity levels).
 int  chartSec = timeframe.in_seconds()
@@ -152,7 +205,7 @@ if viewMode and not allowView
 if not allowOtherSymbol and syminfo.root != "MNQ"
     runtime.error("MNQ Engine needs MNQ1! (this chart is " + syminfo.tickerid + "). For testing only, turn on 'Allow a non-MNQ symbol'.")
 
-// ═══════════════════════════════ HTF REQUESTS (6 in total) ════════════════
+// ═══════════════════════════════ HTF REQUESTS (7 in total) ════════════════
 // Every library feed returns x[1] and is requested with lookahead_on: the
 // expr[1] + lookahead_on pattern. Only CLOSED HTF bars are ever used.
 // A feed below the chart timeframe is not real HTF data: it is requested on the
@@ -175,6 +228,9 @@ core.HtfState h30r = getHtf(ok30 ? "30" : timeframe.period)
 core.HtfState h4   = ok4 ? h4r : naState
 core.HtfState h1   = ok1 ? h1r : naState
 core.HtfState h30  = ok30 ? h30r : naState
+// 5M structure for v2 context (same engine, closed 5M bars only)
+core.HtfState h5r  = getHtf(ok5 ? "5" : timeframe.period)
+core.HtfState h5   = ok5 ? h5r : naState
 [ph5, pl5, pt5, tc5r] = request.security(syminfo.tickerid, ok5 ? "5" : timeframe.period, core.swingFeed(swingLen5), lookahead = barmerge.lookahead_on)
 [pdhr, pdlr, pdor, pdcr] = request.security(syminfo.tickerid, okD ? "D" : timeframe.period, core.prevBarRange(), lookahead = barmerge.lookahead_on)
 [pwhr, pwlr, pwor, pwcr] = request.security(syminfo.tickerid, okW ? "W" : timeframe.period, core.prevBarRange(), lookahead = barmerge.lookahead_on)
@@ -305,7 +361,23 @@ float atrPrev = atr1[1]
 float ph1     = ta.pivothigh(high, swingLen1, swingLen1)
 float pl1     = ta.pivotlow(low, swingLen1, swingLen1)
 int   pt1     = time[swingLen1]
-float minPen  = math.max(penTicks * syminfo.mintick, penAtr * atrPrev)
+// Short pivots (L = MSS length): MSS structure, and v2 local liquidity pools
+float ph2     = ta.pivothigh(high, mssLen, mssLen)
+float pl2     = ta.pivotlow(low, mssLen, mssLen)
+int   pt2     = time[mssLen]
+var float swHi2    = na
+var float swLo2    = na
+var int   swHiBar2 = na
+var int   swLoBar2 = na
+if not na(ph2)
+    swHi2    := ph2
+    swHiBar2 := bar_index - mssLen
+if not na(pl2)
+    swLo2    := pl2
+    swLoBar2 := bar_index - mssLen
+// Session-aware ATR (v2): max(ATR, median range of this minute over past sessions). Updated on confirmed bars.
+var float sAtr = na
+float minPen  = math.max(penTicks * syminfo.mintick, penAtr * (v2 ? nz(sAtr, atrPrev) : atrPrev))
 float eqTol   = math.max(eqTicks * syminfo.mintick, eqAtr * atrPrev)
 int   mod     = hour(time, "America/New_York") * 60 + minute(time, "America/New_York")
 bool  dayRoll = chartSec >= 86400 or timeframe.change("D")
@@ -327,22 +399,29 @@ bool  exAsia  = sessExact(sessAsia)
 bool  exLon   = sessExact(sessLon)
 bool  exNY    = sessExact(sessNY)
 bool  exOR    = sessExact(sessOR)
+bool  exON    = sessExact(sessON)
 bool  inAsia  = exAsia and not na(time(timeframe.period, sessAsia, "America/New_York"))
 bool  inLon   = exLon and not na(time(timeframe.period, sessLon, "America/New_York"))
 bool  inNY    = exNY and not na(time(timeframe.period, sessNY, "America/New_York"))
 bool  inOR    = exOR and not na(time(timeframe.period, sessOR, "America/New_York"))
+bool  inON    = v2 and exON and not na(time(timeframe.period, sessON, "America/New_York"))
 
 var array<core.Pool>       highPools = array.new<core.Pool>()
 var array<core.Pool>       lowPools  = array.new<core.Pool>()
 var array<core.SweepEvent> pending   = array.new<core.SweepEvent>()
 var array<core.SweepEvent> hist      = array.new<core.SweepEvent>()
-array<core.SweepEvent>     resolvedNow = array.new<core.SweepEvent>()
+array<core.SweepEvent>     resolvedNow = array.new<core.SweepEvent>()   // legacy setups
+array<core.SweepEvent>     revNow      = array.new<core.SweepEvent>()   // v2 reversal setups
+bool tapLow  = false   // v2: this bar swept a local / 1M swing low and closed back above (continuation zone for longs)
+bool tapHigh = false
 float baseVol = na
 var core.SessionRange sAsia = core.SessionRange.new()
 var core.SessionRange sLon  = core.SessionRange.new()
 var core.SessionRange sNY   = core.SessionRange.new()
 var core.SessionRange sOR   = core.SessionRange.new()
+var core.SessionRange sON   = core.SessionRange.new()
 var core.RvolBase     rvb   = execTf ? core.newRvolBase(rvolDays) : na   // 1m only: not allocated on other timeframes
+var core.RvolBase     rngB  = execTf and v2 ? core.newRvolBase(rvolDays) : na   // v2 session ATR (bar ranges per minute)
 var bool  liqReady    = false
 var float rvolNow     = na
 var int   rvolSamples = 0
@@ -359,12 +438,15 @@ showCls(int cls) => cls == 1 ? showValid : cls == 2 ? showUnconf : cls == 3 ? sh
 
 handleResolved(core.SweepEvent e) =>
     color  base = e.dir == 1 ? bullCol : bearCol
-    color  col  = e.cls == 1 ? base : e.cls == 2 ? color.new(base, 45) : e.cls == 5 ? color.new(#9c27b0, 10) : neuCol
-    string tip  = e.reason + "\nTrend tag: " + core.trendTagText(e.trendTag) + " (info only)\nID " + e.id + "\nDecided at the close of the " + fmtT(e.resolvedTime) + " bar"
-    if showCls(e.cls)
+    [g2, gt2]   = core.sweepGrade(e, v2P)
+    bool   useG = v2 and e.cls <= 3
+    color  col  = useG ? (g2 == 2 ? base : g2 == 1 ? color.new(base, 45) : neuCol) : e.cls == 1 ? base : e.cls == 2 ? color.new(base, 45) : e.cls == 5 ? color.new(#9c27b0, 10) : neuCol
+    string tip  = (useG ? gt2 + "\n\n" : "") + e.reason + "\nTrend tag: " + core.trendTagText(e.trendTag) + " (info only)\nID " + e.id + "\nDecided at the close of the " + fmtT(e.resolvedTime) + " bar"
+    bool   show = useG ? (g2 == 2 ? showValid : g2 == 1 ? showUnconf : showFailed) : showCls(e.cls)
+    if show
         bool up = e.dir == 1
         line.new(e.extremeTime, e.level, time, e.level, xloc = xloc.bar_time, color = color.new(col, 30), style = line.style_dotted)
-        label.new(time, e.extreme, core.sweepClassShort(e.cls) + (up ? " ▲" : " ▼") + "\n" + e.pools, xloc = xloc.bar_time, style = up ? label.style_label_up : label.style_label_down, color = color.new(col, 15), textcolor = color.white, size = size.small, tooltip = tip)
+        label.new(time, e.extreme, (useG ? (g2 == 2 ? "✓ Sweep strong" : g2 == 1 ? "~ Sweep ok" : "✗ Sweep weak") : core.sweepClassShort(e.cls)) + (up ? " ▲" : " ▼") + "\n" + e.pools, xloc = xloc.bar_time, style = up ? label.style_label_up : label.style_label_down, color = color.new(col, 15), textcolor = color.white, size = size.small, tooltip = tip)
     if logLiq
         log.info("[EVENT] " + e.id + " | " + str.replace_all(tip, "\n", " | "))
     if alertValid and e.cls == 1
@@ -394,12 +476,15 @@ if barstate.isconfirmed
         rvolNow     := rv
         rvolSamples := rvN
         baseVol     := not na(rv) and rv > 0 ? volume / rv : na
+    float todRng = execTf and v2 ? core.todStep(rngB, mod, high - low, rvolMinSamples) : na
+    sAtr := math.max(atrPrev, nz(todRng, atrPrev))
 
     // 3) Session windows
     bool endAsia = core.sessionUpdate(sAsia, inAsia, high, low, time, liqReady)
     bool endLon  = core.sessionUpdate(sLon, inLon, high, low, time, liqReady)
     bool endNY   = core.sessionUpdate(sNY, inNY, high, low, time, liqReady)
     bool endOR   = core.sessionUpdate(sOR, inOR, high, low, time, liqReady)
+    bool endON   = core.sessionUpdate(sON, inON, high, low, time, liqReady)
 
     if liqReady
         if execTf
@@ -408,11 +493,17 @@ if barstate.isconfirmed
                 array<core.Pool> pools = side == 1 ? highPools : lowPools
                 array<core.Pool> hits  = core.takePenetrated(pools, high, low, minPen, bar_index)
                 if hits.size() > 0
+                    for q in hits
+                        if q.kind <= 1 and (side == -1 ? close > q.level : close < q.level)
+                            if side == -1
+                                tapLow := true
+                            else
+                                tapHigh := true
                     int pi = pendingIdx(side)
                     if pi >= 0
                         core.attachPools(pending.get(pi), hits)
                     else
-                        pending.push(core.startSweep(hits, side, bar_index, time, atrPrev, minPen, depthAtr))
+                        pending.push(core.startSweep(hits, side, bar_index, time, v2 ? sAtr : atrPrev, minPen, v2 ? v2MaxDepth : depthAtr))
 
             // 4b) Advance pending events by this bar; resolve when the rules allow
             if pending.size() > 0
@@ -420,7 +511,10 @@ if barstate.isconfirmed
                     core.SweepEvent e = pending.get(i)
                     if core.updateSweep(e, open, high, low, close, bar_index, time, rvolNow, reclaimBars, failBars, wickMin, minRvol)
                         e.trendTag := core.trendTag(e.dir, biasLbl)
-                        if e.cls == 1 or (allowUnconf and e.cls == 2)
+                        if v2
+                            if e.cls <= 3
+                                revNow.push(e)
+                        else if e.cls == 1 or (allowUnconf and e.cls == 2)
                             resolvedNow.push(e)
                         pending.remove(i)
                         hist.push(e)
@@ -453,6 +547,8 @@ if barstate.isconfirmed
             addLevel(sNY, 7)
         if endOR
             addLevel(sOR, 4)
+        if endON
+            addLevel(sON, 10)
         if newD
             if core.addLevelPool(highPools, pdh, 1, 8, pdo, bar_index, close)
                 logPool("new", 8, 1, pdh)
@@ -478,6 +574,15 @@ if barstate.isconfirmed
                 if core.addSwingPool(lowPools, pl5, -1, 2, pt5, bar_index, close, eqTol, maxSwingPools) == 2
                     logPool("equal lows", 3, -1, pl5)
 
+            // v2 local liquidity: short pivots (L = MSS length), few and short-lived
+            if v2 and localMax > 0
+                if not na(ph2)
+                    core.addLocalPool(highPools, ph2, 1, pt2, bar_index, close, eqTol, localMax)
+                if not na(pl2)
+                    core.addLocalPool(lowPools, pl2, -1, pt2, bar_index, close, eqTol, localMax)
+                core.pruneLocal(highPools, bar_index, localAge)
+                core.pruneLocal(lowPools, bar_index, localAge)
+
             // 4e) Expire old swing / EQ pools
             core.prunePools(highPools, bar_index, maxAge1, maxAge5)
             core.prunePools(lowPools, bar_index, maxAge1, maxAge5)
@@ -489,20 +594,46 @@ float cumV    = ta.cum(nz(volume))
 float cumD    = ta.cum(nz(barD))
 float cumB    = ta.cum(nz(baseVol))
 float cumBN   = ta.cum(na(baseVol) ? 0.0 : 1.0)
-float ph2     = ta.pivothigh(high, mssLen, mssLen)
-float pl2     = ta.pivotlow(low, mssLen, mssLen)
-var float swHi2 = na
-var float swLo2 = na
-if not na(ph2)
-    swHi2 := ph2
-if not na(pl2)
-    swLo2 := pl2
 bool  dispUp  = core.isDisplacement(open, high, low, close, atrPrev, dispBodyAtr, dispBodyPct, 1)
 bool  dispDn  = core.isDisplacement(open, high, low, close, atrPrev, dispBodyAtr, dispBodyPct, -1)
 float bodyAtr = math.abs(close - open) / atrPrev
 bool  fvgUp   = low > high[2]
 bool  fvgDn   = high < low[2]
 int   bucket  = int(math.floor(mod / 30.0))
+
+// ── v2 market state. Every value is final at its bar's close; nothing is rewritten. ──
+bool  inRth     = not na(time(timeframe.period, "0930-1600", "America/New_York"))
+bool  rthStart  = inRth and not inRth[1]
+float vwapV     = ta.vwap(hlc3, vwapMode == "RTH (09:30)" ? rthStart : dayRoll)
+float erDen     = math.sum(math.abs(close - close[1]), erLen)
+float erV       = erDen > 0 ? math.abs(close - close[erLen]) / erDen : na
+int   regime    = na(erV) ? 0 : erV >= erTrend ? (close > close[erLen] ? 1 : -1) : 0
+bool  inSigSess = not sessFilter or not na(time(timeframe.period, sigSess, "America/New_York"))
+float pbDepthL  = ta.highest(high, 20) - low
+float pbDepthS  = high - ta.lowest(low, 20)
+// Latest open FVG on each side (for IFVG and continuation zones). Filled on a close through it, or expired.
+var float bullTop = na
+var float bullBot = na
+var int   bullBar = na
+var float bearTop = na
+var float bearBot = na
+var int   bearBar = na
+if barstate.isconfirmed and execTf
+    float fvgMin = math.max(fvgMinTicks * syminfo.mintick, fvgMinAtr * atrPrev)
+    if fvgUp and low - high[2] >= fvgMin
+        bullTop := low
+        bullBot := high[2]
+        bullBar := bar_index
+    else if not na(bullTop) and (close < bullBot or bar_index - bullBar > fvgExpiry)
+        bullTop := na
+        bullBot := na
+    if fvgDn and low[2] - high >= fvgMin
+        bearTop := low[2]
+        bearBot := high
+        bearBar := bar_index
+    else if not na(bearTop) and (close > bearTop or bar_index - bearBar > fvgExpiry)
+        bearTop := na
+        bearBot := na
 
 max_bars_back(cumV, 300)
 max_bars_back(cumD, 300)
@@ -521,6 +652,14 @@ max_bars_back(dispDn, 300)
 max_bars_back(bodyAtr, 300)
 max_bars_back(fvgUp, 300)
 max_bars_back(fvgDn, 300)
+max_bars_back(atrPrev, 300)
+max_bars_back(sAtr, 300)
+max_bars_back(swHiBar2, 300)
+max_bars_back(swLoBar2, 300)
+max_bars_back(bullTop, 300)
+max_bars_back(bullBot, 300)
+max_bars_back(bearTop, 300)
+max_bars_back(bearBot, 300)
 
 var core.FlowParams flowP = core.FlowParams.new(ofDomImb, ofDomRvol, ofAbsImb, ofAbsVol, ofAbsImpact, ofExhShift)
 var core.ExecParams execP = core.ExecParams.new(dispBodyAtr, dispBodyPct, mssWindow, fvgMinTicks, fvgMinAtr, fvgExpiry, fvgGrace, entryMethod, retestImbMin, stopAnchor, stopTicks, stopAtr, maxRAtr, minRAtr, tp2MinR, pointValue, riskUsd, maxQty, minScore, requireFlow)
@@ -622,9 +761,45 @@ retire(core.Setup s, string why) =>
     setupHist.push(s)
     true
 
-array<core.Setup> signalsNow = array.new<core.Setup>()   // setups that signalled on this bar (the strategy build reads it)
+// ═══════════════════════════════ SIGNALS (shared by v2 and legacy) ════════
+array<core.Sig> signalsNow = array.new<core.Sig>()   // signals of this bar (the strategy build reads it)
 
-if execTf and barstate.isconfirmed and liqReady
+// Board state (an object, so helper functions can update it)
+type Board
+    core.Sig last
+    string   skip  = ""
+    int      skipT
+    string   live  = ""
+var Board bd = Board.new()
+
+toSig(core.Setup s) =>
+    core.Sig.new(id = s.id, model = 0, dir = s.dir, entry = s.entry, stop = s.stop, riskPts = s.riskPts, tp1 = s.tp1, tp2 = s.tp2, tp1Name = "1R", tp2Name = s.tp2Name, rr1 = 1.0, rr2 = s.riskPts > 0 ? math.abs(s.tp2 - s.entry) / s.riskPts : na, qty = s.qty, score = s.score, grade = 0, trendTag = s.trendTag, stopNote = "beyond the sweep extreme", scoreTxt = s.scoreTxt, reason = s.reason, bar = s.doneBar, t = s.doneTime)
+
+sigLabel(core.Sig s) => (s.dir == 1 ? "LONG " : "SHORT ") + (s.model == 1 ? "EARLY" : s.model == 2 ? "CONF" : s.model == 3 ? "CONT" : "v1") + (s.model > 0 ? " " + core.gradeText(s.grade) : "")
+planText(core.Sig s) => "Entry " + px(s.entry) + " (market at the next open)\nStop " + px(s.stop) + " · risk " + fmtN(s.riskPts) + " pt\nTP1 " + px(s.tp1) + " (" + fmtN(s.rr1) + "R · " + s.tp1Name + ")\nTP2 " + px(s.tp2) + " (" + fmtN(s.rr2) + "R · " + s.tp2Name + ")\nSize " + str.tostring(s.qty) + " MNQ for $" + str.tostring(riskUsd) + " risk"
+
+drawSig(core.Sig s) =>
+    if showSignals
+        bool  up  = s.dir == 1
+        color c   = up ? bullCol : bearCol
+        color cg  = s.grade == 3 or s.model == 0 ? c : s.grade == 2 ? color.new(c, 20) : color.new(c, 50)
+        int   x2  = bar_index + 30
+        color tpC = color.new(#4caf50, 10)
+        line.new(bar_index, s.entry, x2, s.entry, color = color.new(color.white, 20))
+        line.new(bar_index, s.stop, x2, s.stop, color = color.new(#ff5252, 10))
+        line.new(bar_index, s.tp1, x2, s.tp1, color = tpC, style = line.style_dotted)
+        line.new(bar_index, s.tp2, x2, s.tp2, color = tpC, style = line.style_dashed)
+        label.new(bar_index, up ? low : high, sigLabel(s), style = up ? label.style_label_up : label.style_label_down, color = cg, textcolor = color.white, size = size.normal, tooltip = s.id + "\n" + planText(s) + "\n\n" + s.reason + "\n\n" + s.scoreTxt + "\n\nSignal at the close of the " + fmtT(s.t) + " bar (confirmed; it never moves).")
+    true
+
+alertSig(core.Sig s) =>
+    if alertSignals
+        alert("MNQ " + sigLabel(s) + " | id=" + s.id + " | entry=" + px(s.entry) + " (market next bar) | stop=" + px(s.stop) + " | TP1=" + px(s.tp1) + " (" + fmtN(s.rr1) + "R) | TP2=" + px(s.tp2) + " (" + fmtN(s.rr2) + "R) | qty=" + str.tostring(s.qty) + " | score=" + str.tostring(s.score) + "/100 (not a probability) | bias=" + core.biasLabelText(biasLbl) + " (" + core.trendTagText(s.trendTag) + ") | flow estimated | confirmed bar close", alert.freq_once_per_bar_close)
+    true
+
+
+if execTf and barstate.isconfirmed and liqReady and not v2
+    // LEGACY (v1) ENGINE, unchanged.
     // 1) New setups from sweeps decided on this bar. Bars between the sweep
     //    extreme and now already closed, so they are replayed (no entries).
     for e in resolvedNow
@@ -652,7 +827,9 @@ if execTf and barstate.isconfirmed and liqReady
         int rl = processSetup(longS)
         if rl == 1 and longS.id != lastSigId
             lastSigId := longS.id
-            signalsNow.push(longS)
+            core.Sig sgL = toSig(longS)
+            signalsNow.push(sgL)
+            bd.last := sgL
             alertSignal(longS)
         if longS.stage == 3 or longS.stage == -1
             setupHist.push(longS)
@@ -661,13 +838,215 @@ if execTf and barstate.isconfirmed and liqReady
         int rs = processSetup(shortS)
         if rs == 1 and shortS.id != lastSigId
             lastSigId := shortS.id
-            signalsNow.push(shortS)
+            core.Sig sgL = toSig(shortS)
+            signalsNow.push(sgL)
+            bd.last := sgL
             alertSignal(shortS)
         if shortS.stage == 3 or shortS.stage == -1
             setupHist.push(shortS)
             shortS := na
     while setupHist.size() > 100
         setupHist.shift()
+
+
+// ═══════════════════════════════ V2 ENTRY ENGINE ══════════════════════════
+var core.Rev  longR  = na
+var core.Rev  shortR = na
+var core.Cont longC  = core.Cont.new(dir = 1)
+var core.Cont shortC = core.Cont.new(dir = -1)
+
+float sA       = nz(sAtr, atrPrev)
+// Trend established for CONTINUATION: 5M structure in the direction, HTF bias not opposite, price not
+// clearly through VWAP (the trigger itself must close on the VWAP side).
+bool  vwSideL  = not na(vwapV) and close > vwapV - 0.5 * sA
+bool  vwSideS  = not na(vwapV) and close < vwapV + 0.5 * sA
+bool  biasOkL  = h5.state == 1 and biasLbl >= 0 and vwSideL
+bool  biasOkS  = h5.state == -1 and biasLbl <= 0 and vwSideS
+bool  touchVwL = not na(vwapV) and low <= vwapV + vwTolAtr * sA
+bool  touchVwS = not na(vwapV) and high >= vwapV - vwTolAtr * sA
+bool  touchFvgL = not na(bullTop[1]) and low <= bullTop[1]
+bool  touchFvgS = not na(bearBot[1]) and high >= bearBot[1]
+
+biasWhy(int d) =>
+    string a = h5.state == d ? "" : "5M structure " + (h5.state == -d ? (d == 1 ? "bearish" : "bullish") : "not set yet")
+    string b = (d == 1 ? vwSideL : vwSideS) ? "" : "price " + (d == 1 ? "below" : "above") + " VWAP"
+    string c = biasLbl * d >= 0 ? "" : "HTF " + core.biasLabelText(biasLbl)
+    string s = a
+    s := b == "" ? s : s == "" ? b : s + ", " + b
+    s := c == "" ? s : s == "" ? c : s + ", " + c
+    s == "" ? "—" : s
+
+barAt2(int i) =>
+    core.V2Bar.new(bi = bar_index - i, t = time[i], o = open[i], h = high[i], l = low[i], c = close[i], ph = high[i + 1], pl = low[i + 1], atr = atrPrev[i], sAtr = sAtr[i], swHi = swHi2[i], swHiBar = swHiBar2[i], swLo = swLo2[i], swLoBar = swLoBar2[i], dispUp = dispUp[i], dispDn = dispDn[i], bodyAtr = bodyAtr[i], fvgUp = fvgUp[i], fvgUpTop = low[i], fvgUpBot = high[i + 2], fvgUpMidDisp = dispUp[i + 1], fvgDn = fvgDn[i], fvgDnTop = low[i + 2], fvgDnBot = high[i], fvgDnMidDisp = dispDn[i + 1], bearFvgTop = bearTop[i + 1], bearFvgBot = bearBot[i + 1], bullFvgTop = bullTop[i + 1], bullFvgBot = bullBot[i + 1])
+
+v2Ctx(int d) =>
+    core.V2Ctx.new(h5State = h5.state, trendTag = core.trendTag(d, biasLbl), alignCode = alCode, vwap = vwapV, regime = regime, cvdAgree = (cumD - cumD[5]) * d > 0)
+
+sigReason(core.Sig sg, core.Rev r, string zones) =>
+    string tx = ""
+    if sg.model == 1
+        tx := "✓ " + r.gradeTxt + "\n✓ early reversal bar " + str.tostring(sg.bar - r.armBar) + " bar(s) after the reclaim\n· MSS not confirmed yet" + (na(r.mssLevel) ? "" : " (level " + px(r.mssLevel) + ")") + ": more risk"
+    else if sg.model == 2
+        tx := "✓ " + r.gradeTxt + "\n✓ MSS: close beyond " + px(r.mssLevel) + ", " + str.tostring(r.mssBar - r.sw.extremeBar) + " bars after the sweep\n" + (sg.bar == r.mssBar ? "✓ entry at the MSS close (body ≥ " + fmtN(momBody) + "×ATR)" : "✓ retest of the " + r.zoneName + " " + px(r.zoneBot) + "–" + px(r.zoneTop) + " with a " + (sg.dir == 1 ? "bullish" : "bearish") + " close")
+    else
+        tx := "✓ trend: 5M structure " + (sg.dir == 1 ? "bullish" : "bearish") + ", HTF not opposite, close " + (sg.dir == 1 ? "above" : "below") + " VWAP\n✓ pullback into " + zones + "\n✓ resumption: close beyond the previous bar's " + (sg.dir == 1 ? "high" : "low")
+    tx + "\n✓ stop " + sg.stopNote + "\n✓ room: TP1 " + fmtN(sg.rr1) + "R (" + sg.tp1Name + "), TP2 " + fmtN(sg.rr2) + "R (" + sg.tp2Name + ")"
+
+tradeOpen() =>
+    bool o = false
+    if not na(bd.last)
+        o := bd.last.status == 0 or bd.last.status == 1
+    o
+
+// Builds, scores and (when publish) publishes one v2 signal. Skips go to the board with their reason.
+trySig(int model, int dir, string id, float anchor, float altAnchor, string anchorName, core.Rev r, string zones, bool publish) =>
+    core.Sig res = na
+    string   why = ""
+    if not inSigSess
+        why := "outside signal hours"
+    else if oneAtATime and tradeOpen()
+        why := "a trade is still open (" + bd.last.id + ")"
+    else
+        [sg, w] = core.v2Entry(model, dir, id, close, anchor, altAnchor, anchorName, atrPrev, sA, dir == 1 ? highPools : lowPools, v2P, bar_index, time)
+        if na(sg)
+            why := w
+        else
+            float tb = sA > 0 ? math.abs(close - open) / sA : 0.0
+            [sc, stx] = core.scoreV2(sg, r, zones, tb, v2Ctx(dir), v2P)
+            int g = core.gradeOf(sc, v2P)
+            sg.score    := sc
+            sg.grade    := g
+            sg.scoreTxt := stx
+            sg.trendTag := core.trendTag(dir, biasLbl)
+            sg.reason   := sigReason(sg, r, zones)
+            if g < minGrade
+                why := "score " + str.tostring(sc) + " = " + (g == 0 ? "below grade B" : "grade " + core.gradeText(g)) + " (minimum " + minGradeIn + ")"
+            else
+                res := sg
+    if publish
+        if na(res)
+            bd.skip  := (dir == 1 ? "LONG " : "SHORT ") + core.modelText(model) + " skipped: " + why
+            bd.skipT := time
+        else
+            bd.last := res
+            signalsNow.push(res)
+            drawSig(res)
+            alertSig(res)
+    [res, why]
+
+revZone(core.Rev r) =>
+    if showZones and r.state == 2 and na(r.zone)
+        color c = r.dir == 1 ? bullCol : bearCol
+        r.zone := box.new(r.mssBar, r.zoneTop, bar_index + 1, r.zoneBot, border_color = color.new(c, 50), bgcolor = color.new(c, 85), text = r.zoneName, text_size = size.tiny, text_color = color.new(color.white, 40), text_halign = text.align_right)
+    if not na(r.zone)
+        r.zone.set_right(r.state == 2 ? bar_index + 1 : bar_index)
+        if r.state == -1
+            r.zone.set_bgcolor(color.new(neuCol, 88))
+            r.zone.set_border_color(color.new(neuCol, 60))
+    true
+
+devAdd(string lt, core.Sig sg, int model, int d, string why) =>
+    string t = (d == 1 ? "LONG " : "SHORT ") + core.modelText(model) + (na(sg) ? " forming, but would be skipped: " + why : " " + core.gradeText(sg.grade) + " forming · E " + px(sg.entry) + " · SL " + px(sg.stop) + " · TP2 " + fmtN(sg.rr2) + "R")
+    lt == "" ? t : lt + "\n" + t
+
+// Follow the last signal (stop, TP1, TP2, time-out) on confirmed bars. Also clears the intrabar view.
+if execTf and barstate.isconfirmed
+    bd.live := ""
+    if not na(bd.last)
+        core.sigTrack(bd.last, high, low, bar_index, maxTradeBars)
+
+if v2 and execTf and barstate.isconfirmed and liqReady
+    // 1) Reversal setups from sweeps that resolved on this bar. Bars between the sweep
+    //    extreme and now already closed: they are replayed for structure, never for entries.
+    for e in revNow
+        [g, gt] = core.sweepGrade(e, v2P)
+        if g >= 1
+            int k = bar_index - e.startBar
+            core.FlowStats fa = classified(flowWin(k + 1, ofApproach), 0, na)
+            core.FlowStats fs = classified(flowWin(0, k + 1), -e.dir, fa.imb)
+            core.Rev r = core.newRev(e, g, gt, bar_index, fa, fs)
+            int back = bar_index - e.extremeBar
+            if back >= 1
+                for i = back to 1
+                    if r.state == 1 or r.state == 2
+                        core.revStep(r, barAt2(i), v2P, false)
+            core.Rev old = e.dir == 1 ? longR : shortR
+            if not na(old) and old.state == 2
+                bd.skip  := (e.dir == 1 ? "LONG" : "SHORT") + " sweep " + e.pools + " not used: the earlier setup already has an MSS and is waiting for its retest"
+                bd.skipT := time
+            else
+                if not na(old)
+                    old.state  := -1
+                    old.reason := "Replaced by a newer sweep (" + e.pools + ")"
+                    revZone(old)
+                if e.dir == 1
+                    longR := r
+                else
+                    shortR := r
+        else
+            bd.skip  := (e.dir == 1 ? "LONG" : "SHORT") + " not traded: " + gt
+            bd.skipT := time
+
+    // 2) EARLY and CONFIRMED triggers on this bar
+    for d in array.from(1, -1)
+        core.Rev r = d == 1 ? longR : shortR
+        if not na(r)
+            int ev = core.revStep(r, barAt2(0), v2P, true)
+            if ev == 1 or ev == 2
+                bool want = ev == 1 ? useEarly : useConf
+                core.Sig got = na
+                if want
+                    [sg, why] = trySig(ev, d, (d == 1 ? "LONG-" : "SHORT-") + (ev == 1 ? "E-" : "C-") + r.id, r.sw.extreme, ev == 2 ? r.altStop : na, "sweep extreme", r, "", true)
+                    got := sg
+                if not na(got)
+                    r.state   := 3
+                    r.doneBar := bar_index
+                    r.reason  := "Signalled: " + got.id
+                else if ev == 1
+                    r.earlyDone := true
+                else if bar_index == r.mssBar
+                    r.mssMom := false   // wait for a retest instead
+            revZone(r)
+            if r.state == 3 or r.state == -1
+                if r.state == -1
+                    bd.skip  := (d == 1 ? "LONG" : "SHORT") + " setup ended: " + r.reason
+                    bd.skipT := time
+                if d == 1
+                    longR := na
+                else
+                    shortR := na
+
+    // 3) CONTINUATION
+    for d in array.from(1, -1)
+        core.Cont c = d == 1 ? longC : shortC
+        int ev = core.contStep(c, barAt2(0), v2P, d == 1 ? biasOkL : biasOkS, d == 1 ? touchVwL : touchVwS, d == 1 ? touchFvgL : touchFvgS, d == 1 ? tapLow : tapHigh, d == 1 ? pbDepthL : pbDepthS, vwapV, d == 1 ? h5.swingLow : h5.swingHigh, true)
+        if ev == 1 and useCont
+            [sg, why] = trySig(3, d, (d == 1 ? "LONG-T-" : "SHORT-T-") + str.format_time(time, "yyMMdd-HHmm", "America/New_York"), c.pbExt, na, "pullback " + (d == 1 ? "low" : "high"), na, c.zones, true)
+            if not na(sg)
+                c.lastSigBar := bar_index
+                c.touchBar   := na
+                c.pbExt      := na
+                c.zones      := ""
+
+// Intrabar "forming" view: the same steps on COPIES of the state with the live bar.
+// Dashboard only: no marker, no alert, nothing stored. It confirms only if the bar closes that way.
+if v2 and execTf and liqReady and barstate.isrealtime and not barstate.isconfirmed
+    string lt = ""
+    for d in array.from(1, -1)
+        core.Rev r = d == 1 ? longR : shortR
+        if not na(r)
+            core.Rev rc = r.copy()
+            int ev = core.revStep(rc, barAt2(0), v2P, true)
+            if (ev == 1 and useEarly) or (ev == 2 and useConf)
+                [sg, why] = trySig(ev, d, "forming", r.sw.extreme, ev == 2 ? rc.altStop : na, "sweep extreme", rc, "", false)
+                lt := devAdd(lt, sg, ev, d, why)
+        core.Cont cs = d == 1 ? longC : shortC
+        core.Cont cc = cs.copy()
+        int ev2 = core.contStep(cc, barAt2(0), v2P, d == 1 ? biasOkL : biasOkS, d == 1 ? touchVwL : touchVwS, d == 1 ? touchFvgL : touchFvgS, false, d == 1 ? pbDepthL : pbDepthS, vwapV, d == 1 ? h5.swingLow : h5.swingHigh, true)
+        if ev2 == 1 and useCont
+            [sg2, why2] = trySig(3, d, "forming", cc.pbExt, na, "pullback", na, cc.zones, false)
+            lt := devAdd(lt, sg2, 3, d, why2)
+    bd.live := lt
 
 // Rolling flow (dashboard) and impact baseline: percentile first, then store (no lookahead). 1m only.
 if execTf and barstate.isconfirmed
@@ -742,8 +1121,10 @@ plot(na(rollF) ? na : rollF.imb, "Flow I, rolling (est.)", display = display.dat
 plot(barD,     "Bar delta (est.)", display = display.data_window)
 plot(showRange ? hR.swingHigh : na, "Dealing range high (30M; lowest HTF shown above 30M)", color = color.new(neuCol, 40), style = plot.style_stepline)
 plot(showRange ? hR.swingLow  : na, "Dealing range low", color = color.new(neuCol, 40), style = plot.style_stepline)
+plot(showVwap ? vwapV : na, "VWAP", color = color.new(#ffb300, 15), linewidth = 1)
 
-// ═══════════════════════════════ DASHBOARD ════════════════════════════════
+// ═══════════════════════════════ BOARD ════════════════════════════════════
+// Simple: only what an entry needs. Detailed adds HTF numbers, estimated flow and self-checks.
 tablePos = switch tablePosIn
     "Top left"     => position.top_left
     "Bottom right" => position.bottom_right
@@ -751,26 +1132,23 @@ tablePos = switch tablePosIn
     "Middle right" => position.middle_right
     => position.top_right
 
-var table T = showTable ? table.new(tablePos, compactDash ? 1 : 5, compactDash ? 8 : viewMode ? 16 : 23, bgcolor = color.new(#131722, 5), border_color = color.new(#2a2e39, 0), border_width = 1, frame_color = color.new(#434651, 0), frame_width = 1) : na
+bool detailed = boardMode == "Detailed"
+int  bRows    = viewMode ? 6 : detailed ? 11 : 8
+var table T = showTable ? table.new(tablePos, 2, bRows, bgcolor = color.new(#131722, 8), border_color = color.new(#2a2e39, 0), border_width = 1, frame_color = color.new(#434651, 0), frame_width = 1) : na
 
-cell(int c, int r, string txt, color tc = color.white, color bg = na, string tip = "", string ha = text.align_left) =>
-    table.cell(T, c, r, txt, text_color = tc, bgcolor = bg, text_size = size.small, text_halign = ha, tooltip = tip)
+cell(int c, int r, string txt, color tc = color.white, color bg = na, string tip = "") =>
+    table.cell(T, c, r, txt, text_color = tc, bgcolor = bg, text_size = size.small, text_halign = text.align_left, tooltip = tip)
 
-tfRow(int r, string name, core.HtfState h, int cls, bool ok) =>
-    color c = dirCol(cls)
-    cell(0, r, name, ok ? color.white : neuCol)
-    if ok
-        cell(1, r, fmtS(h.bias), c, color.new(c, 85), biasTip(h), text.align_right)
-        cell(2, r, na(h.bias) ? "warming up" : core.classText(cls), c)
-        cell(3, r, structText(h), dirCol(h.state))
-        cell(4, r, fmtT(h.closeTime), color.new(color.white, 25), na, "Open " + fmtT(h.openTime) + " → close " + fmtT(h.closeTime) + " (" + tz + ")")
-    else
-        cell(1, r, "n/a", neuCol, na, "", text.align_right)
-        cell(2, r, "below chart TF", neuCol, na, "A " + name + " bias cannot be built from " + tfLabel + " bars. It is left out of the combined bias, and the other weights are re-normalised.")
-        cell(3, r, "", neuCol)
-        cell(4, r, "", neuCol)
+row(int r, string name, string txt, color tc = color.white, string tip = "") =>
+    cell(0, r, name, color.new(color.white, 45))
+    cell(1, r, txt, tc, na, tip)
 
-// ── View-mode helpers ──
+dist(float lv) => (lv - close >= 0 ? "+" : "") + str.tostring(lv - close, "0.00")
+poolTxt(core.Pool q) => core.poolName(q.kind, q.side, q.count) + " " + px(q.level) + " (" + dist(q.level) + ")"
+nearTxt(array<core.Pool> pools, bool swings) =>
+    array<core.Pool> np = core.nearest(pools, close, 1, swings)
+    np.size() > 0 ? poolTxt(np.get(0)) : "none"
+
 tfShort(string name, bool ok, core.HtfState h, int cls) => name + " " + (ok ? (na(h.bias) ? "…" : fmtS(h.bias) + " " + arrowOf(cls)) : "n/a")
 
 naLevels() =>
@@ -779,6 +1157,8 @@ naLevels() =>
         a.push("PWH/PWL")
     if not okD
         a.push("PDH/PDL")
+    if v2 and not exON
+        a.push("ONH/ONL")
     if not exAsia
         a.push("Asia")
     if not exLon
@@ -790,28 +1170,9 @@ naLevels() =>
     a.size() == 0 ? "All levels are exact on " + tfLabel : "n/a on " + tfLabel + ": " + a.join(", ")
 
 string naLevelsTip = "A session high/low is built only when the chart's bars open exactly on the session's start and end (CME bars start at 18:00 New York). Otherwise it is left out, never estimated. PDH/PDL need a chart at or below 1D, PWH/PWL at or below 1W."
-string viewNote    = "VIEW ONLY on " + tfLabel + ": HTF bias + liquidity levels. No sweeps, setups, signals or alerts (those are 1m rules). Switch to 1m for entries."
-string viewTip     = "Levels are drawn until a closed " + tfLabel + " bar trades through them by more than the min penetration. On 1m the same levels are swept, classified and traded; here they are only shown."
-string biasHead    = na(B) ? (nTf == 0 ? "HTF bias n/a above 4H" : "bias warming up") : core.biasLabelText(biasLbl) + " (" + core.alignmentText(alCode, alDir) + ") · B " + fmtS(B)
+string viewNote    = "VIEW ONLY on " + tfLabel + ": bias + levels. No setups, signals or alerts (those are 1m rules). Switch to 1m for entries."
+string biasHead    = na(B) ? (nTf == 0 ? "HTF bias n/a above 4H" : "bias warming up") : core.biasLabelText(biasLbl) + " (" + core.alignmentText(alCode, alDir) + ")"
 string tfBasis     = nTf == 3 ? "" : " · over " + str.tostring(nTf) + " of 3 HTFs"
-
-poolsText(array<core.Pool> pools) =>
-    array<core.Pool> near = core.nearest(pools, close, 2, false)
-    string s = ""
-    for p in near
-        float dist = p.level - close
-        s := s + (s == "" ? "" : "   ·   ") + core.poolName(p.kind, p.side, p.count) + " " + str.tostring(p.level, format.mintick) + " (" + (dist >= 0 ? "+" : "") + str.tostring(dist, "0.00") + ")"
-    s == "" ? "—" : s
-
-lastOf(int dir) =>
-    core.SweepEvent res = na
-    if hist.size() > 0
-        for i = hist.size() - 1 to 0
-            core.SweepEvent e = hist.get(i)
-            if e.dir == dir
-                res := e
-                break
-    res
 
 lastSetup(int stage) =>
     core.Setup res = na
@@ -823,15 +1184,6 @@ lastSetup(int stage) =>
                 break
     res
 
-sweepRow(int r, string name, int dir) =>
-    core.SweepEvent e = lastOf(dir)
-    color c = na(e) ? neuCol : e.cls == 1 ? dirCol(dir) : e.cls == 2 ? color.new(dirCol(dir), 40) : neuCol
-    cell(0, r, name, color.white)
-    if na(e)
-        cell(1, r, "none yet", neuCol)
-    else
-        cell(1, r, core.sweepClassShort(e.cls) + " · " + e.pools + " · " + fmtT(e.resolvedTime) + " · RVOL " + fmtN(e.rvolMax) + " · " + core.trendTagText(e.trendTag), c, na, e.reason + "\nID " + e.id)
-
 setupLine(core.Setup s) =>
     string t = "waiting for a valid sweep"
     if not na(s)
@@ -841,133 +1193,76 @@ setupLine(core.Setup s) =>
             t := "FVG " + px(s.fvgBot) + "–" + px(s.fvgTop) + " armed · " + str.tostring(math.max(0, fvgExpiry - (bar_index - s.fvgBar))) + " bars left" + (na(s.touchBar) ? "" : " · retesting") + (s.lastCheck == "" ? "" : " · flow check ✗")
     t
 
-setupTip(core.Setup s) =>
-    na(s) ? "" : s.id + "\nSweep: " + s.sw.reason + (s.lastCheck == "" ? "" : "\n" + s.lastCheck)
+// One side's readiness: what exists, and exactly what is still missing for each entry type.
+readyText(int d) =>
+    float lastH = barstate.isconfirmed ? high : high[1]
+    float lastL = barstate.isconfirmed ? low : low[1]
+    string a = ""
+    if v2
+        core.Rev  r = d == 1 ? longR : shortR
+        core.Cont c = d == 1 ? longC : shortC
+        if not na(r)
+            a := "Sweep ✓ " + r.sw.pools + " (" + (r.grade == 2 ? "strong" : "acceptable") + ")\n" + core.revWhy(r, lastH, lastL, bar_index, v2P)
+        else
+            a := "No sweep yet · nearest " + (d == 1 ? "low: " : "high: ") + nearTxt(d == 1 ? lowPools : highPools, true)
+        a := a + "\n" + core.contWhy(c, d == 1 ? biasOkL : biasOkS, biasWhy(d), lastH, lastL, d == 1 ? pbDepthL : pbDepthS, sA, bar_index, v2P)
+        if oneAtATime and tradeOpen()
+            a := a + "\n(a trade is open: new signals wait)"
+    else
+        a := "v1: " + setupLine(d == 1 ? longS : shortS)
+    a
 
-sigLine(core.Setup s) =>
-    na(s) ? "none yet" : (s.dir == 1 ? "LONG " : "SHORT ") + fmtT(s.doneTime) + " · E " + px(s.entry) + " · SL " + px(s.stop) + " · TP1 " + px(s.tp1) + " · TP2 " + px(s.tp2) + " · " + str.tostring(s.qty) + " ct · " + str.tostring(s.score) + "/100 · " + core.trendTagText(s.trendTag)
+isReady(int d) =>
+    bool rdy = false
+    if v2
+        core.Rev  r = d == 1 ? longR : shortR
+        core.Cont c = d == 1 ? longC : shortC
+        rdy := (not na(r) and (r.state == 2 or not r.earlyDone)) or ((d == 1 ? biasOkL : biasOkS) and not na(c.touchBar))
+    rdy
 
-rejLine(core.Setup s) =>
-    na(s) ? "none" : (s.dir == 1 ? "Long " : "Short ") + fmtT(s.doneTime) + ": " + str.split(s.reason, "\n").get(0)
+readyTip(int d) =>
+    string t = "● = an entry can trigger on the next bar close · ○ = still building"
+    if v2
+        core.Rev r = d == 1 ? longR : shortR
+        if not na(r)
+            t := r.gradeTxt + "\n\n" + t
+    t
 
-if not na(T) and barstate.isfirst and not compactDash and viewMode
-    for r = 0 to 15
-        for c = 0 to 4
-            table.cell(T, c, r, "")
-    table.merge_cells(T, 0, 0, 4, 0)    // title
-    table.merge_cells(T, 2, 5, 4, 5)    // combined label
-    table.merge_cells(T, 1, 6, 4, 6)    // alignment
-    table.merge_cells(T, 1, 7, 4, 7)    // setup tags
-    table.merge_cells(T, 2, 8, 4, 8)    // premium / discount
-    table.merge_cells(T, 1, 9, 4, 9)    // checks
-    table.merge_cells(T, 0, 10, 4, 10)  // liquidity header
-    for r = 11 to 13
-        table.merge_cells(T, 1, r, 4, r)
-    table.merge_cells(T, 0, 14, 4, 14)  // view note
-    table.merge_cells(T, 0, 15, 4, 15)  // footer
-
-if not na(T) and barstate.isfirst and not compactDash and not viewMode
-    for r = 0 to 22
-        for c = 0 to 4
-            table.cell(T, c, r, "")
-    table.merge_cells(T, 0, 0, 4, 0)    // title
-    table.merge_cells(T, 2, 5, 4, 5)    // combined label
-    table.merge_cells(T, 1, 6, 4, 6)    // alignment
-    table.merge_cells(T, 1, 7, 4, 7)    // setup tags
-    table.merge_cells(T, 2, 8, 4, 8)    // premium / discount
-    table.merge_cells(T, 1, 9, 4, 9)    // checks
-    table.merge_cells(T, 0, 10, 4, 10)  // liquidity header
-    for r = 11 to 15
-        table.merge_cells(T, 1, r, 4, r)
-    table.merge_cells(T, 0, 16, 4, 16)  // execution header
-    for r = 17 to 21
-        table.merge_cells(T, 1, r, 4, r)
-    table.merge_cells(T, 0, 22, 4, 22)  // footer
+if not na(T) and barstate.isfirst
+    table.merge_cells(T, 0, 0, 1, 0)
+    if viewMode
+        table.merge_cells(T, 0, 5, 1, 5)
 
 if not na(T) and barstate.islast
-    bool   okAll  = laViol == 0 and ibViol == 0
-    color  lc     = dirCol(biasLbl)
-    core.Setup lastSig = lastSetup(3)
-    core.Setup lastRej = lastSetup(-1)
-    string checks = "No-lookahead " + (laViol == 0 ? "OK" : str.tostring(laViol) + " ✗") + " · Intrabar " + (ibViol == 0 ? "OK" : str.tostring(ibViol) + " ✗")
-    string flowT  = "Flow " + core.flowSummary(rollF) + " · last " + str.tostring(ofApproach) + " bars"
-    string flowTip = "ESTIMATED from bar ranges (Tier C): buy share = (close − low) / (high − low). Not real bid/ask delta."
-    if compactDash and viewMode
-        string warn = syminfo.root != "MNQ" ? " ⚠ not MNQ" : ""
-        cell(0, 0, "MNQ · VIEW " + tfLabel + " · " + biasHead + warn, lc, color.new(lc, 80), "HTF bias is information, not a filter." + (nTf == 3 ? "" : "\nHTFs below the chart TF are left out; the other weights are re-normalised."))
-        cell(0, 1, tfShort("4H", ok4, h4, c4) + " · " + tfShort("1H", ok1, h1, c1) + " · " + tfShort("30M", ok30, h30, c30) + tfBasis, color.new(color.white, 15))
-        cell(0, 2, "Long → " + core.trendTagText(tagLong) + " · Short → " + core.trendTagText(tagShort) + " · " + core.pdZoneText(pd, eqBand) + (na(pd) ? "" : " (" + rangeTf + " range)"), color.new(color.white, 15))
-        cell(0, 3, "Above: " + (liqReady ? poolsText(highPools) : "warming up"), bearCol, na, viewTip)
-        cell(0, 4, "Below: " + (liqReady ? poolsText(lowPools) : "warming up"), bullCol, na, viewTip)
-        cell(0, 5, naLevels(), neuCol, na, naLevelsTip)
-        cell(0, 6, viewNote, color.new(color.orange, 10))
-        cell(0, 7, checks, okAll ? color.new(color.white, 40) : bearCol, na, "No-lookahead: chart bars that opened before the close of any HTF bar they use. Intrabar: bias changes while the source HTF bar stayed the same. Both must stay 0.")
-    else if compactDash
-        string warn = syminfo.root != "MNQ" ? " ⚠ not MNQ" : ""
-        cell(0, 0, "MNQ · " + (na(B) ? "bias warming up" : core.biasLabelText(biasLbl) + " (" + core.alignmentText(alCode, alDir) + ") · B " + fmtS(B)) + warn, lc, color.new(lc, 80), "4H " + fmtS(h4.bias) + " · 1H " + fmtS(h1.bias) + " · 30M " + fmtS(h30.bias) + "\nHTF bias is information, not a filter.")
-        cell(0, 1, "Long → " + core.trendTagText(tagLong) + " · Short → " + core.trendTagText(tagShort) + " · " + core.pdZoneText(pd, eqBand), color.new(color.white, 15))
-        cell(0, 2, flowT, dirCol(na(rollF) ? 0 : rollF.state >= 2 ? 1 : rollF.state <= -2 ? -1 : 0), na, flowTip)
-        cell(0, 3, "Long: " + setupLine(longS), na(longS) ? neuCol : bullCol, na, setupTip(longS))
-        cell(0, 4, "Short: " + setupLine(shortS), na(shortS) ? neuCol : bearCol, na, setupTip(shortS))
-        cell(0, 5, "Last signal: " + sigLine(lastSig), na(lastSig) ? neuCol : dirCol(lastSig.dir), na, na(lastSig) ? "" : sigText(lastSig))
-        cell(0, 6, "Last reject: " + rejLine(lastRej), neuCol, na, na(lastRej) ? "" : lastRej.id + "\n" + lastRej.reason)
-        cell(0, 7, checks + " · RVOL " + str.tostring(rvolSamples) + "/" + str.tostring(rvolDays) + " sessions" + (liqReady ? "" : " · liquidity warming up") + " · score ≠ probability", okAll ? color.new(color.white, 40) : bearCol)
+    bool   okAll = laViol == 0 and ibViol == 0
+    color  lc    = dirCol(biasLbl)
+    string vwTxt = na(vwapV) ? "VWAP n/a" : (close >= vwapV ? "above" : "below") + " VWAP " + px(vwapV)
+    string regTx = regime == 1 ? "Trending ↑" : regime == -1 ? "Trending ↓" : "Ranging"
+    string warn  = (syminfo.root != "MNQ" ? " ⚠ not MNQ" : "") + (okAll ? "" : " ⚠ self-check failed")
+    if viewMode
+        cell(0, 0, "MNQ · VIEW " + tfLabel + " · " + biasHead + warn, lc, color.new(lc, 80))
+        row(1, "HTF", tfShort("4H", ok4, h4, c4) + " · " + tfShort("1H", ok1, h1, c1) + " · " + tfShort("30M", ok30, h30, c30) + tfBasis, color.new(color.white, 15))
+        row(2, "MARKET", regTx + " · " + vwTxt, color.new(color.white, 15))
+        row(3, "LEVELS", liqReady ? "↑ " + nearTxt(highPools, false) + "\n↓ " + nearTxt(lowPools, false) : "warming up (waits for the first full CME day)", color.new(color.white, 15))
+        row(4, "N/A", naLevels(), neuCol, naLevelsTip)
+        cell(0, 5, viewNote, color.new(color.orange, 10))
     else
-        string warn = syminfo.root != "MNQ" ? "  ⚠ not MNQ" : ""
-        cell(0, 0, (viewMode ? "MNQ ENGINE · VIEW ONLY · " + tfLabel : "MNQ ENGINE · Phase 6") + warn, color.white, color.new(viewMode ? color.orange : #2962ff, 60), "", text.align_center)
-        color hc = color.new(color.white, 45)
-        cell(0, 1, "TF", hc)
-        cell(1, 1, "b", hc, na, "", text.align_right)
-        cell(2, 1, "Bias", hc)
-        cell(3, 1, "Structure", hc)
-        cell(4, 1, "HTF bar closed", hc)
-        tfRow(2, "4H",  h4,  c4, ok4)
-        tfRow(3, "1H",  h1,  c1, ok1)
-        tfRow(4, "30M", h30, c30, ok30)
-        cell(0, 5, "Combined", color.white)
-        cell(1, 5, fmtS(B), lc, color.new(lc, 80), "B = " + str.tostring(w4) + "·b4H + " + str.tostring(w1) + "·b1H + " + str.tostring(w30) + "·b30M (normalised" + (nTf == 3 ? ")" : " over the HTFs this chart can show)"), text.align_right)
-        cell(2, 5, na(B) ? (nTf == 0 ? "n/a above 4H" : "warming up") : core.biasLabelText(biasLbl), lc, color.new(lc, 80))
-        cell(0, 6, "Alignment", color.white)
-        cell(1, 6, core.alignmentText(alCode, alDir) + "   (4H " + (ok4 ? arrowOf(c4) : "n/a") + " · 1H " + (ok1 ? arrowOf(c1) : "n/a") + " · 30M " + (ok30 ? arrowOf(c30) : "n/a") + ")" + tfBasis, dirCol(alDir))
-        cell(0, 7, "Setup tag", color.white)
-        cell(1, 7, "Long → " + core.trendTagText(tagLong) + "   ·   Short → " + core.trendTagText(tagShort), color.new(color.white, 15), na, "Information only. Longs and shorts can trigger in any bias. Alignment adds score points only for with-trend setups.")
-        cell(0, 8, "Prem/Disc", color.white)
-        cell(1, 8, na(pd) ? "n/a" : str.tostring(pd * 100, "0") + "%", pd > 0.5 + eqBand ? bearCol : pd < 0.5 - eqBand ? bullCol : neuCol, na, "", text.align_right)
-        cell(2, 8, core.pdZoneText(pd, eqBand) + " · " + rangeTf + " range " + str.tostring(hR.swingLow, format.mintick) + " – " + str.tostring(hR.swingHigh, format.mintick), color.new(color.white, 25), na, "p = (close − last " + rangeTf + " swing low) / (last " + rangeTf + " swing high − last " + rangeTf + " swing low). Display only.")
-        cell(0, 9, "Checks", color.white)
-        cell(1, 9, checks, okAll ? bullCol : bearCol, na, "No-lookahead: chart bars that opened before the close of any HTF bar they use. Intrabar: bias changes while the source HTF bar stayed the same. Both must stay 0.")
-        if viewMode
-            cell(0, 10, "LIQUIDITY LEVELS · unswept" + (liqReady ? "" : " · warming up (waits for the first full CME day on the chart)"), color.white, color.new(color.orange, 80), "", text.align_center)
-            cell(0, 11, "Above", color.white)
-            cell(1, 11, poolsText(highPools), bearCol, na, viewTip)
-            cell(0, 12, "Below", color.white)
-            cell(1, 12, poolsText(lowPools), bullCol, na, viewTip)
-            cell(0, 13, "Levels", color.white)
-            cell(1, 13, naLevels(), neuCol, na, naLevelsTip)
-            cell(0, 14, viewNote, color.new(color.orange, 10), na, viewTip, text.align_center)
-            cell(0, 15, "Information, not advice · times in " + tz, color.new(color.white, 50), na, "", text.align_center)
-    if not compactDash and not viewMode
-        cell(0, 10, "LIQUIDITY" + (liqReady ? "" : " · warming up (waits for the first full CME day on the chart)"), color.white, color.new(#2962ff, 80), "", text.align_center)
-        cell(0, 11, "Above", color.white)
-        cell(1, 11, poolsText(highPools), bearCol, na, str.tostring(highPools.size()) + " active high pools (incl. plain swings)")
-        cell(0, 12, "Below", color.white)
-        cell(1, 12, poolsText(lowPools), bullCol, na, str.tostring(lowPools.size()) + " active low pools (incl. plain swings)")
-        sweepRow(13, "Bull event", 1)
-        sweepRow(14, "Bear event", -1)
-        cell(0, 15, "RVOL", color.white)
-        cell(1, 15, na(rvolNow) ? "n/a · baseline " + str.tostring(rvolSamples) + " of " + str.tostring(rvolMinSamples) + " sessions needed" : fmtN(rvolNow) + " · " + str.tostring(rvolSamples) + "/" + str.tostring(rvolDays) + " sessions · last closed bar", color.new(color.white, 15))
-        cell(0, 16, "EXECUTION", color.white, color.new(#2962ff, 80), "", text.align_center)
-        cell(0, 17, "Flow", color.white)
-        cell(1, 17, flowT, color.new(color.white, 15), na, flowTip)
-        cell(0, 18, "Long setup", color.white)
-        cell(1, 18, setupLine(longS), na(longS) ? neuCol : bullCol, na, setupTip(longS))
-        cell(0, 19, "Short setup", color.white)
-        cell(1, 19, setupLine(shortS), na(shortS) ? neuCol : bearCol, na, setupTip(shortS))
-        cell(0, 20, "Last signal", color.white)
-        cell(1, 20, sigLine(lastSig), na(lastSig) ? neuCol : dirCol(lastSig.dir), na, na(lastSig) ? "" : sigText(lastSig))
-        cell(0, 21, "Last reject", color.white)
-        cell(1, 21, rejLine(lastRej), neuCol, na, na(lastRej) ? "" : lastRej.id + "\n" + lastRej.reason)
-        cell(0, 22, "Information, not advice · score is a prior, not a win probability · flow is estimated · times in " + tz, color.new(color.white, 50), na, "", text.align_center)
+        string s5 = h5.state == 1 ? "▲" : h5.state == -1 ? "▼" : "–"
+        cell(0, 0, "MNQ · " + biasHead + " · 5M " + s5 + " · " + regTx + " · " + vwTxt + warn, lc, color.new(lc, 80), "HTF bias = 4H/1H/30M (information; it gates only CONTINUATION). 5M = 5-minute structure. Market state from the 1m efficiency ratio.")
+        for d in array.from(1, -1)
+            bool rdy = isReady(d)
+            color dc = d == 1 ? bullCol : bearCol
+            row(d == 1 ? 1 : 2, (rdy ? "● " : "○ ") + (d == 1 ? "LONG" : "SHORT"), readyText(d), rdy ? dc : color.new(color.white, 25), readyTip(d))
+        row(3, "FORMING", bd.live == "" ? "nothing forming" : bd.live + "\n(intrabar · not a signal until the bar closes)", bd.live == "" ? neuCol : color.orange, "Recomputed on every tick of the live bar. No marker, no alert, nothing stored. Signals and alerts come only at the bar close.")
+        core.Sig ls = bd.last
+        row(4, "LAST", na(ls) ? "no signal yet" : sigLabel(ls) + " · " + str.tostring(ls.score) + "/100 · " + fmtT(ls.t) + " · " + core.sigStatusText(ls.status), na(ls) ? neuCol : dirCol(ls.dir), na(ls) ? "" : ls.id + "\n" + planText(ls) + "\n\n" + ls.reason + "\n\n" + ls.scoreTxt)
+        row(5, "PLAN", na(ls) ? "—" : "E " + px(ls.entry) + " · SL " + px(ls.stop) + " (" + fmtN(ls.riskPts) + " pt)\nTP1 " + px(ls.tp1) + " (" + fmtN(ls.rr1) + "R) · TP2 " + px(ls.tp2) + " (" + fmtN(ls.rr2) + "R) · " + str.tostring(ls.qty) + " MNQ", na(ls) ? neuCol : color.white)
+        row(6, "LEVELS", liqReady ? "↑ " + nearTxt(highPools, false) + "   ↓ " + nearTxt(lowPools, false) : "warming up (waits for the first full CME day)", color.new(color.white, 15), "Nearest unswept level each side (PDH/PDL, PWH/PWL, ONH/ONL, sessions, OR, EQH/EQL).")
+        row(7, "SKIPPED", bd.skip == "" ? "—" : fmtT(bd.skipT) + " · " + bd.skip, neuCol, "The last setup that was rejected, and exactly why.")
+        if detailed
+            row(8, "HTF", tfShort("4H", ok4, h4, c4) + " · " + tfShort("1H", ok1, h1, c1) + " · " + tfShort("30M", ok30, h30, c30) + " · B " + fmtS(B), color.new(color.white, 15), "4H " + biasTip(h4) + "\n\n1H " + biasTip(h1) + "\n\n30M " + biasTip(h30))
+            row(9, "FLOW", "est. " + core.flowSummary(rollF) + "\nATR " + fmtN(atrPrev) + " · session ATR " + fmtN(sA) + " · ER " + fmtN(erV) + " · RVOL " + fmtN(rvolNow), color.new(color.white, 15), "Flow is ESTIMATED from bar ranges (Tier C), not real bid/ask delta.")
+            row(10, "CHECKS", "No-lookahead " + (laViol == 0 ? "OK" : str.tostring(laViol) + " ✗") + " · intrabar " + (ibViol == 0 ? "OK" : str.tostring(ibViol) + " ✗") + " · RVOL " + str.tostring(rvolSamples) + "/" + str.tostring(rvolDays) + " sessions" + (liqReady ? "" : " · liquidity warming up") + " · score ≠ probability", okAll ? color.new(color.white, 40) : bearCol)
 
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -975,7 +1270,10 @@ if not na(T) and barstate.islast
 //  indicator. Orders: market entry at the next bar's open (E3), stop and
 //  targets from the setup. Costs: commission and slippage are set in the
 //  strategy() properties (Settings → Properties).
-//  Results are reported in R and split by trend tag and by sample half.
+//  Results are reported in R and split by entry model (EARLY / CONFIRMED /
+//  CONTINUATION, or LEGACY), grade, trend tag and sample half. Switch
+//  Entries (v2) → Engine to "Legacy (v1)" to compare old vs new on the
+//  same chart and costs.
 //  A small sample is NOT evidence of an edge.
 // ═══════════════════════════════════════════════════════════════════════════
 string G_BT = "Backtest"
@@ -983,6 +1281,7 @@ string sizeMode = input.string("Fixed contracts", "Position size", options = ["F
 int    fixedQty = input.int(2, "Fixed contracts", minval = 1, maxval = 50, group = G_BT, tooltip = "2 lets the 50/50 exit split work. Risk-based sizing uses 'Risk per trade ($)' and 'Max contracts'.")
 string exitPlan = input.string("50% TP1, 50% TP2, stop to break-even after TP1", "Exit plan", options = ["50% TP1, 50% TP2, stop to break-even after TP1", "All at TP1", "All at TP2"], group = G_BT)
 string tagOnly  = input.string("All tags", "Trade only", options = ["All tags", "With-trend only", "Neutral only", "Countertrend only"], group = G_BT, tooltip = "Run each group on its own to compare. The stats table always shows all groups.")
+string mdlOnly  = input.string("All models", "Trade only model", options = ["All models", "EARLY only", "CONFIRMED only", "CONTINUATION only"], group = G_BT, tooltip = "Each model alone shows its own result without the others taking its place (one trade at a time).")
 string sample   = input.string("All history", "Sample", options = ["All history", "First half (in-sample)", "Second half (out-of-sample)"], group = G_BT, tooltip = "Splits the loaded history at its midpoint in time. Tune on the first half, then check the second half without changing anything.")
 string statsPos = input.string("Bottom left", "Stats table position", options = ["Bottom left", "Bottom right", "Top left"], group = G_BT)
 
@@ -990,12 +1289,15 @@ var int   firstT   = time
 int       midT     = firstT + int((last_bar_time - firstT) / 2)
 bool      inSample = sample == "All history" ? true : sample == "First half (in-sample)" ? time < midT : time >= midT
 
+mdlAllowed(int m) => mdlOnly == "All models" or (mdlOnly == "EARLY only" and m == 1) or (mdlOnly == "CONFIRMED only" and m == 2) or (mdlOnly == "CONTINUATION only" and m == 3) or m == 0
 tagAllowed(int tag) => tagOnly == "All tags" or (tagOnly == "With-trend only" and tag == 1) or (tagOnly == "Neutral only" and tag == 0) or (tagOnly == "Countertrend only" and tag == -1)
 
 // Open-trade bookkeeping
 var string curId     = ""
 var int    curDir    = 0
 var int    curTag    = 0
+var int    curModel  = 0
+var int    curGrade  = 0
 var int    curT      = na
 var float  curStop   = na
 var float  curTp2    = na
@@ -1008,6 +1310,11 @@ var bool   beDone    = false
 var array<float> tR    = array.new<float>()
 var array<int>   tTag  = array.new<int>()
 var array<int>   tTime = array.new<int>()
+var array<int>   tMdl  = array.new<int>()
+var array<int>   tGrd  = array.new<int>()
+var int nSess = 0
+if rthStart
+    nSess += 1
 var int skippedBusy = 0
 var int skippedFilt = 0
 
@@ -1016,12 +1323,12 @@ for s in signalsNow
     int q = sizeMode == "Fixed contracts" ? fixedQty : s.qty
     if curId != "" or strategy.position_size != 0
         skippedBusy += 1
-    else if not inSample or not tagAllowed(s.trendTag) or q < 1
+    else if not inSample or not tagAllowed(s.trendTag) or not mdlAllowed(s.model) or q < 1
         skippedFilt += 1
     else
         int q1 = exitPlan == "All at TP1" ? q : exitPlan == "All at TP2" ? 0 : int(math.floor(q / 2.0))
         int q2 = q - q1
-        strategy.entry(s.id, s.dir == 1 ? strategy.long : strategy.short, qty = q, comment = (s.dir == 1 ? "L " : "S ") + str.tostring(s.score))
+        strategy.entry(s.id, s.dir == 1 ? strategy.long : strategy.short, qty = q, comment = sigLabel(s) + " " + str.tostring(s.score))
         if q1 > 0
             strategy.exit("TP1 " + s.id, from_entry = s.id, qty = q1, stop = s.stop, limit = s.tp1, comment_profit = "TP1", comment_loss = "SL")
         if q2 > 0
@@ -1029,6 +1336,8 @@ for s in signalsNow
         curId     := s.id
         curDir    := s.dir
         curTag    := s.trendTag
+        curModel  := s.model
+        curGrade  := s.grade
         curT      := time
         curStop   := s.stop
         curTp2    := s.tp2
@@ -1053,11 +1362,14 @@ if curId != "" and strategy.position_size == 0 and strategy.closedtrades > ctAtE
         tR.push(pnl / (risk * pointValue * curQty))
         tTag.push(curTag)
         tTime.push(curT)
+        tMdl.push(curModel)
+        tGrd.push(curGrade)
     curId := ""
 
 // 4) Stats table: R-multiples by trend tag and by sample half
 statRow(int mode) =>
-    // mode: 0 all, 1 with-trend, 2 neutral, 3 countertrend, 4 first half, 5 second half
+    // mode: 0 all · 1 EARLY · 2 CONFIRMED · 3 CONTINUATION · 4 LEGACY · 5 A+ · 6 A · 7 B
+    //       8 with-trend · 9 neutral · 10 countertrend · 11 first half · 12 second half
     int   n = 0
     int   w = 0
     float sum = 0.0
@@ -1067,7 +1379,9 @@ statRow(int mode) =>
         for i = 0 to tR.size() - 1
             int  tg = tTag.get(i)
             int  tt = tTime.get(i)
-            bool use = mode == 0 or (mode == 1 and tg == 1) or (mode == 2 and tg == 0) or (mode == 3 and tg == -1) or (mode == 4 and tt < midT) or (mode == 5 and tt >= midT)
+            int  tm = tMdl.get(i)
+            int  gr = tGrd.get(i)
+            bool use = mode == 0 or (mode >= 1 and mode <= 3 and tm == mode) or (mode == 4 and tm == 0) or (mode == 5 and gr == 3) or (mode == 6 and gr == 2) or (mode == 7 and gr == 1) or (mode == 8 and tg == 1) or (mode == 9 and tg == 0) or (mode == 10 and tg == -1) or (mode == 11 and tt < midT) or (mode == 12 and tt >= midT)
             if use
                 float r = tR.get(i)
                 n   += 1
@@ -1091,7 +1405,7 @@ maxDdR() =>
     dd
 
 statsTablePos = statsPos == "Bottom right" ? position.bottom_right : statsPos == "Top left" ? position.top_left : position.bottom_left
-var table ST = table.new(statsTablePos, 6, 9, bgcolor = color.new(#131722, 5), border_color = color.new(#2a2e39, 0), border_width = 1, frame_color = color.new(#434651, 0), frame_width = 1)
+var table ST = table.new(statsTablePos, 6, 17, bgcolor = color.new(#131722, 5), border_color = color.new(#2a2e39, 0), border_width = 1, frame_color = color.new(#434651, 0), frame_width = 1)
 
 stCell(int c, int r, string t, color tc = color.white, color bg = na) =>
     table.cell(ST, c, r, t, text_color = tc, bgcolor = bg, text_size = size.small, text_halign = c == 0 ? text.align_left : text.align_right)
@@ -1107,26 +1421,40 @@ fillStat(int r, string name, int mode) =>
     stCell(5, r, n == 0 ? "—" : (sum >= 0 ? "+" : "") + str.tostring(sum, "0.0") + "R", c)
 
 if barstate.isfirst
-    for r = 0 to 8
+    for r = 0 to 16
         for c = 0 to 5
             table.cell(ST, c, r, "")
     table.merge_cells(ST, 0, 0, 5, 0)
-    table.merge_cells(ST, 0, 8, 5, 8)
+    table.merge_cells(ST, 0, 15, 5, 15)
+    table.merge_cells(ST, 0, 16, 5, 16)
 
 if barstate.islast
-    stCell(0, 0, "BACKTEST (R after costs) · " + tagOnly + " · " + sample, color.white, color.new(#2962ff, 60))
+    stCell(0, 0, "BACKTEST (R after costs) · " + (v2 ? "v2" : "LEGACY v1") + " · " + mdlOnly + " · " + tagOnly + " · " + sample, color.white, color.new(#2962ff, 60))
     color hc = color.new(color.white, 45)
     stCell(0, 1, "Group", hc)
     stCell(1, 1, "Trades", hc)
     stCell(2, 1, "Win", hc)
-    stCell(3, 1, "Avg R", hc)
+    stCell(3, 1, "Exp. R", hc)
     stCell(4, 1, "PF", hc)
     stCell(5, 1, "Total", hc)
     fillStat(2, "All", 0)
-    fillStat(3, "With-trend", 1)
-    fillStat(4, "Neutral", 2)
-    fillStat(5, "Countertrend", 3)
-    fillStat(6, "1st half", 4)
-    fillStat(7, "2nd half", 5)
+    fillStat(3, v2 ? "EARLY" : "LEGACY", v2 ? 1 : 4)
+    fillStat(4, v2 ? "CONFIRMED" : "—", v2 ? 2 : 99)
+    fillStat(5, v2 ? "CONTINUATION" : "—", v2 ? 3 : 99)
+    fillStat(6, "Grade A+", 5)
+    fillStat(7, "Grade A", 6)
+    fillStat(8, "Grade B", 7)
+    fillStat(9, "With-trend", 8)
+    fillStat(10, "Neutral", 9)
+    fillStat(11, "Countertrend", 10)
+    fillStat(12, "1st half", 11)
+    fillStat(13, "2nd half", 12)
+    stCell(0, 14, "Sessions (RTH opens)")
+    stCell(1, 14, str.tostring(nSess))
+    stCell(2, 14, "Trades/session")
+    stCell(3, 14, nSess > 0 ? str.tostring(float(tR.size()) / nSess, "0.0") : "—")
+    stCell(4, 14, "Max DD")
+    stCell(5, 14, str.tostring(maxDdR(), "0.0") + "R")
+    stCell(0, 15, "Win = trade closed above 0R after costs (a break-even after TP1 can be slightly negative). Exp. R = average R per trade = expectancy.", color.new(color.white, 50))
     string note = "Max DD " + str.tostring(maxDdR(), "0.0") + "R · skipped: " + str.tostring(skippedBusy) + " in position, " + str.tostring(skippedFilt) + " filtered · history " + str.format_time(firstT, "MM-dd", tz) + "→" + str.format_time(last_bar_time, "MM-dd", tz) + (tR.size() < 30 ? " · under 30 trades: NOT significant" : "")
-    stCell(0, 8, note, tR.size() < 30 ? color.new(#ffb74d, 0) : color.new(color.white, 40))
+    stCell(0, 16, note, tR.size() < 30 ? color.new(#ffb74d, 0) : color.new(color.white, 40))

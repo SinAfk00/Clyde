@@ -1,5 +1,5 @@
 //@version=6
-// @description MNQ core detection library, shared by the indicator and the (later) strategy. Phase 2: HTF bias engine. Phase 3: liquidity pools, equal highs/lows, sweep classification, RVOL baseline. Phase 4: estimated order flow (Tier C). Phases 5-6: 1M execution, risk, score. Structure + trend score per HTF, combined bias, alignment, bias label, setup trend tag, premium/discount. All values come from CONFIRMED higher-timeframe bars only. The bias is information only: it never gates a setup.
+// @description MNQ core detection library, shared by the indicator and the (later) strategy. Phase 2: HTF bias engine. Phase 3: liquidity pools, equal highs/lows, sweep classification, RVOL baseline. Phase 4: estimated order flow (Tier C). Phases 5-6: 1M execution, risk, score. V2: three entry models (early, confirmed, continuation) with weighted confluence and A+/A/B grades. Structure + trend score per HTF, combined bias, alignment, bias label, setup trend tag, premium/discount. All values come from CONFIRMED higher-timeframe bars only. The bias is information only: it never gates a setup.
 library("MNQCore", overlay = true)
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -12,8 +12,13 @@ library("MNQCore", overlay = true)
 //  Trend tag               : +1 With-trend · 0 Neutral · -1 Countertrend
 //
 //  Pool kind (higher = more significant):
-//     1 1M swing · 2 5M swing · 3 Equal highs/lows · 4 Opening range
-//     5 Asia · 6 London · 7 Prior NY · 8 Prior day · 9 Prior week
+//     0 Local 1M swing (v2, pivot L=2) · 1 1M swing · 2 5M swing
+//     3 Equal highs/lows · 4 Opening range · 5 Asia · 6 London · 7 Prior NY
+//     8 Prior day · 9 Prior week · 10 Overnight (v2, 18:00-09:30; ranks
+//     between Prior NY and Prior day)
+//  V2 entry model          :  0 Legacy (v1) · 1 EARLY · 2 CONFIRMED · 3 CONTINUATION
+//  V2 grade                :  3 A+ · 2 A · 1 B · 0 below minimum (no signal)
+//  V2 sweep grade          :  2 Strong · 1 Acceptable · 0 Weak (not traded)
 //  Pool side               : +1 high pool (buy-side liquidity; its sweep is bearish)
 //                            -1 low pool (sell-side liquidity; its sweep is bullish)
 //  Sweep class             :  0 Pending · 1 Valid sweep · 2 Unconfirmed sweep
@@ -309,7 +314,7 @@ export pdZoneText(float p, float eqBand) =>
 // @type A resting-liquidity level.
 // @field level Price of the pool.
 // @field side +1 high pool, -1 low pool.
-// @field kind Pool kind (1..9, see codes at the top).
+// @field kind Pool kind (0..10, see codes at the top).
 // @field originTime Time the level was formed (used for drawing).
 // @field createdBar 1m bar_index at which the pool became active. It can only be swept on later bars.
 // @field refreshBar Last bar the pool was created or merged (age for expiry).
@@ -428,6 +433,7 @@ export prevBarRange() =>
 export poolName(int kind, int side, int count) =>
     string hl = side == 1 ? "H" : "L"
     string s = switch kind
+        10 => side == 1 ? "ONH" : "ONL"
         9 => side == 1 ? "PWH" : "PWL"
         8 => side == 1 ? "PDH" : "PDL"
         7 => "NY " + hl
@@ -436,6 +442,7 @@ export poolName(int kind, int side, int count) =>
         4 => "OR " + hl
         3 => (side == 1 ? "EQH x" : "EQL x") + str.tostring(count)
         2 => "5M S" + hl
+        0 => "Local " + hl
         => "1M S" + hl
     s
 
@@ -567,6 +574,52 @@ export prunePools(array<Pool> pools, int bi, int maxAge1, int maxAge5) =>
                 pools.remove(i)
     pools.size()
 
+// @function Adds a local 1M swing pool (v2: pivot L=2, kind 0). Skipped if any pool already sits within eqTol, or if this bar closed beyond the level. Keeps at most maxLocal per side.
+// @param pools Pool array of that side.
+// @param level Swing price.
+// @param side +1 / -1.
+// @param originTime Swing bar time.
+// @param bi Current bar_index.
+// @param c Current close.
+// @param eqTol Equal-level tolerance.
+// @param maxLocal Max local pools kept on this side.
+// @returns true if added.
+export addLocalPool(array<Pool> pools, float level, int side, int originTime, int bi, float c, float eqTol, int maxLocal) =>
+    bool added = false
+    bool notBeyond = side == 1 ? c <= level : c >= level
+    if not na(level) and notBeyond
+        bool dup = false
+        for q in pools
+            if math.abs(q.level - level) <= eqTol
+                dup := true
+                break
+        if not dup
+            pools.push(newPool(level, side, 0, originTime, bi))
+            added := true
+            int n = 0
+            int oldest = -1
+            for i = 0 to pools.size() - 1
+                if pools.get(i).kind == 0
+                    n += 1
+                    if oldest < 0 or pools.get(i).createdBar < pools.get(oldest).createdBar
+                        oldest := i
+            if n > maxLocal and oldest >= 0
+                pools.remove(oldest)
+    added
+
+// @function Removes local pools (kind 0) older than maxAge bars.
+// @param pools Pool array.
+// @param bi Current bar_index.
+// @param maxAge Max age in 1m bars.
+// @returns Pools left.
+export pruneLocal(array<Pool> pools, int bi, int maxAge) =>
+    if pools.size() > 0
+        for i = pools.size() - 1 to 0
+            Pool q = pools.get(i)
+            if q.kind == 0 and bi - q.createdBar > maxAge
+                pools.remove(i)
+    pools.size()
+
 // @function Nearest pools to a price.
 // @param pools Pool array.
 // @param px Price.
@@ -589,6 +642,9 @@ export nearest(array<Pool> pools, float px, int n, bool inclSwings) =>
 
 // ─── Sweeps ─────────────────────────────────────────────────────────────────
 
+// Significance order for naming the primary pool: overnight H/L ranks between prior NY and PDH/PDL.
+poolRank(int kind) => kind == 10 ? 75 : kind * 10
+
 pickPrimary(array<Pool> hits) =>
     int best = 0
     if hits.size() > 1
@@ -596,7 +652,7 @@ pickPrimary(array<Pool> hits) =>
             Pool p = hits.get(i)
             Pool b = hits.get(best)
             bool moreExtreme = p.side == 1 ? p.level > b.level : p.level < b.level
-            if p.kind > b.kind or (p.kind == b.kind and moreExtreme)
+            if poolRank(p.kind) > poolRank(b.kind) or (p.kind == b.kind and moreExtreme)
                 best := i
     best
 
@@ -651,7 +707,7 @@ export startSweep(array<Pool> hits, int side, int bi, int t, float atrRef, float
 export attachPools(SweepEvent e, array<Pool> hits) =>
     for p in hits
         string nm = poolName(p.kind, p.side, p.count)
-        if p.kind > e.kind
+        if poolRank(p.kind) > poolRank(e.kind)
             e.pools := nm + " + " + e.pools
             e.level := p.level
             e.kind  := p.kind
@@ -837,6 +893,25 @@ export rvolStep(RvolBase rb, int mod, float vol, int minSamples) =>
     rb.cnt.set(mod, k + 1)
     float rv = not na(med) and med > 0 ? vol / med : na
     [rv, m]
+
+// @function Same-minute-of-day median of any value (v2 uses bar range for a session-aware ATR). The median is taken BEFORE this bar is stored (no lookahead). Call once per confirmed bar.
+// @param rb RvolBase used as a generic ring buffer.
+// @param mod Minute of day (0..1439).
+// @param x This bar's value.
+// @param minSamples Min previous sessions, else na.
+// @returns Median of the previous sessions at this minute, or na.
+export todStep(RvolBase rb, int mod, float x, int minSamples) =>
+    int   k   = rb.cnt.get(mod)
+    int   m   = math.min(k, rb.depth)
+    float med = na
+    if m >= minSamples and m > 0
+        array<float> tmp = array.new<float>()
+        for i = 0 to m - 1
+            tmp.push(rb.vols.get(mod * rb.depth + i))
+        med := tmp.median()
+    rb.vols.set(mod * rb.depth + (k % rb.depth), x)
+    rb.cnt.set(mod, k + 1)
+    med
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  PHASE 4: ORDER FLOW, TIER C ESTIMATE
@@ -1429,6 +1504,736 @@ export tryEntry(Setup s, FlowStats fr, float sigDelta, float entryPx, float atr,
 export stageText(int st) =>
     string s = st == 1 ? "waiting for MSS" : st == 2 ? "FVG armed" : st == 3 ? "signal" : st == -1 ? "rejected" : "n/a"
     s
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  V2 ENTRY ENGINE: THREE MODELS
+//  1 EARLY         sweep (strong / acceptable) → reclaim → early reversal bar
+//                  within a few bars. No MSS or FVG needed. Stop beyond the
+//                  sweep extreme. Score carries an "early" penalty.
+//  2 CONFIRMED     sweep → MSS (close beyond the nearest swing against the
+//                  move) → momentum close on the MSS bar, or a retest of the
+//                  FVG / IFVG / broken MSS level followed by a favourable close.
+//  3 CONTINUATION  established bias (5M structure + VWAP side + HTF not
+//                  opposite) → pullback into VWAP / FVG / local liquidity →
+//                  resumption bar. No fresh sweep needed.
+//  Few mandatory items per model; everything else is weighted (score 0..100,
+//  priors, NOT a win probability) and graded A+ / A / B. Every decision is
+//  taken on a CONFIRMED bar. A "developing" view runs the same step on a COPY
+//  of the state with the live bar, for the dashboard only.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// @type V2 thresholds (all are indicator inputs).
+// @field strongDepth Strong sweep: depth ≤ x × session ATR (1.0).
+// @field maxDepth Acceptable sweep: depth ≤ x × session ATR (1.75).
+// @field strongReclaim Strong sweep: reclaim close within N bars (3).
+// @field maxReclaim Acceptable sweep: reclaim close within N bars (8).
+// @field wickMin Rejection wick share (0.40), or the reclaim bar closes in the favourable half.
+// @field earlyWindow EARLY: trigger within N bars of the reclaim close (3).
+// @field earlyBody EARLY micro-break bar: body ≥ x × session ATR (0.5).
+// @field earlyWick EARLY rejection bar: wick ≥ share of range (0.5) and close in the favourable third.
+// @field earlyPenalty Score points removed for EARLY (structure not confirmed) (10).
+// @field mssWindow CONFIRMED: MSS within N bars of the sweep extreme (20).
+// @field momBody CONFIRMED: MSS-bar body ≥ x × session ATR allows entry at the MSS close (0.8).
+// @field retestExpiry CONFIRMED: retest must come within N bars of the MSS (30).
+// @field fvgMinTicks FVG min size in ticks (2).
+// @field fvgMinAtr FVG min size in ATR (0.25).
+// @field stopTicks Stop buffer ticks (2).
+// @field stopAtr Stop buffer ATR (0.10).
+// @field minRAtr Skip if risk < x × ATR (0.4): stop inside the noise.
+// @field maxRAtr Skip if risk > x × session ATR (3.0).
+// @field tp1R TP1 in R (1.5), or the nearest pool if it lies between tp1R and tp2R.
+// @field tp2R TP2: nearest pool ≥ x R (2.0), else x R.
+// @field minRoomR No signal if the nearest opposing pool is closer than x R (1.5).
+// @field pointValue $ per point per contract (2).
+// @field riskUsd $ risk per trade for sizing.
+// @field maxQty Contract cap.
+// @field scoreB Min score for grade B (45). Below: no signal.
+// @field scoreA Min score for grade A (60).
+// @field scoreAp Min score for grade A+ (75).
+// @field pbMinAtr CONTINUATION: pullback depth ≥ x × session ATR from the recent extreme (0.8).
+// @field contBody CONTINUATION resumption bar: body ≥ x × session ATR (0.3).
+// @field pbWindow CONTINUATION: trigger within N bars of the last zone touch (8).
+// @field contCooldown CONTINUATION: bars between two signals on the same side (5).
+export type V2Params
+    float strongDepth   = 1.0
+    float maxDepth      = 1.75
+    int   strongReclaim = 3
+    int   maxReclaim    = 8
+    float wickMin       = 0.40
+    int   earlyWindow   = 3
+    float earlyBody     = 0.5
+    float earlyWick     = 0.5
+    int   earlyPenalty  = 10
+    int   mssWindow     = 20
+    float momBody       = 0.8
+    int   retestExpiry  = 30
+    int   fvgMinTicks   = 2
+    float fvgMinAtr     = 0.25
+    int   stopTicks     = 2
+    float stopAtr       = 0.10
+    float minRAtr       = 0.4
+    float maxRAtr       = 3.0
+    float tp1R          = 1.5
+    float tp2R          = 2.0
+    float minRoomR      = 1.5
+    float pointValue    = 2.0
+    float riskUsd       = 100.0
+    int   maxQty        = 5
+    int   scoreB        = 45
+    int   scoreA        = 60
+    int   scoreAp       = 75
+    float pbMinAtr      = 0.8
+    float contBody      = 0.3
+    int   pbWindow      = 8
+    int   contCooldown  = 5
+
+// @type The values of one 1m bar that the v2 models need (built by the indicator from closed bars).
+// @field bi Bar index.
+// @field t Bar time.
+// @field o Open.
+// @field h High.
+// @field l Low.
+// @field c Close.
+// @field ph Previous bar high.
+// @field pl Previous bar low.
+// @field atr 1m ATR (previous bar).
+// @field sAtr Session-aware ATR: max(ATR, median range of this minute over past sessions).
+// @field swHi Last confirmed 1M swing high (pivot L=2).
+// @field swHiBar Bar index of that swing high.
+// @field swLo Last confirmed 1M swing low (pivot L=2).
+// @field swLoBar Bar index of that swing low.
+// @field dispUp Bullish displacement candle.
+// @field dispDn Bearish displacement candle.
+// @field bodyAtr Body / ATR.
+// @field fvgUp Bullish FVG completed on this bar.
+// @field fvgUpTop Its top.
+// @field fvgUpBot Its bottom.
+// @field fvgUpMidDisp Its middle bar was a bullish displacement candle.
+// @field fvgDn Bearish FVG completed on this bar.
+// @field fvgDnTop Its top.
+// @field fvgDnBot Its bottom.
+// @field fvgDnMidDisp Its middle bar was a bearish displacement candle.
+// @field bearFvgTop Latest open (unfilled) bearish FVG top, na if none.
+// @field bearFvgBot Latest open bearish FVG bottom.
+// @field bullFvgTop Latest open bullish FVG top, na if none.
+// @field bullFvgBot Latest open bullish FVG bottom.
+export type V2Bar
+    int   bi
+    int   t
+    float o
+    float h
+    float l
+    float c
+    float ph
+    float pl
+    float atr
+    float sAtr
+    float swHi
+    int   swHiBar
+    float swLo
+    int   swLoBar
+    bool  dispUp
+    bool  dispDn
+    float bodyAtr
+    bool  fvgUp
+    float fvgUpTop
+    float fvgUpBot
+    bool  fvgUpMidDisp
+    bool  fvgDn
+    float fvgDnTop
+    float fvgDnBot
+    bool  fvgDnMidDisp
+    float bearFvgTop
+    float bearFvgBot
+    float bullFvgTop
+    float bullFvgBot
+
+// @type A reversal setup (models EARLY and CONFIRMED) built from one graded sweep.
+// @field id Base ID from the sweep, e.g. 261215-0947-PDL.
+// @field dir +1 long, -1 short.
+// @field sw The sweep event.
+// @field grade Sweep grade (2 strong, 1 acceptable).
+// @field gradeTxt Sweep grade checklist.
+// @field sAtr Session-aware ATR at the sweep.
+// @field armBar Bar the sweep resolved (reclaim close). No entry can come from an earlier bar.
+// @field state 1 watching (EARLY window / waiting for MSS) · 2 MSS done, waiting for entry · 3 signalled · -1 ended.
+// @field earlyDone The EARLY window has passed or was used.
+// @field mssLevel Swing level the MSS must close beyond.
+// @field mssLvlBar Bar of that swing.
+// @field mssBar Bar of the MSS close.
+// @field mssMom The MSS bar itself qualifies for a momentum entry.
+// @field dispSeen A displacement candle in the setup direction occurred after the extreme.
+// @field dispBody Strongest such body in ATR.
+// @field fvgTop FVG in the setup direction, top.
+// @field fvgBot FVG bottom.
+// @field fvgBar Bar the FVG completed.
+// @field fvgDisp FVG middle bar was a displacement candle.
+// @field ifvgTop Inverted FVG (opposite gap closed through after the sweep), top.
+// @field ifvgBot IFVG bottom.
+// @field zoneTop Entry zone after the MSS (FVG > IFVG > MSS level), top.
+// @field zoneBot Entry zone bottom.
+// @field zoneName "FVG", "IFVG" or "MSS level".
+// @field touchBar First bar that traded into the zone.
+// @field altStop Structural alternative stop: a swing formed after the sweep inside the move.
+// @field reason Why the setup ended.
+// @field fApproach Flow of the bars before the sweep (est.).
+// @field fSweep Flow of the sweep window (est.).
+// @field doneBar Bar it signalled or ended.
+// @field zone Zone box drawn by the indicator.
+export type Rev
+    string     id
+    int        dir
+    SweepEvent sw
+    int        grade
+    string     gradeTxt  = ""
+    float      sAtr
+    int        armBar
+    int        state     = 1
+    bool       earlyDone = false
+    float      mssLevel
+    int        mssLvlBar
+    int        mssBar
+    bool       mssMom    = false
+    bool       dispSeen  = false
+    float      dispBody
+    float      fvgTop
+    float      fvgBot
+    int        fvgBar
+    bool       fvgDisp   = false
+    float      ifvgTop
+    float      ifvgBot
+    float      zoneTop
+    float      zoneBot
+    string     zoneName  = ""
+    int        touchBar
+    float      altStop
+    string     reason    = ""
+    FlowStats  fApproach
+    FlowStats  fSweep
+    int        doneBar
+    box        zone
+
+// @type Continuation state for one side.
+// @field dir +1 long, -1 short.
+// @field touchBar Last bar that touched a pullback zone.
+// @field pbExt Pullback extreme since the touch window began (stop anchor).
+// @field zones Zones touched in this pullback ("VWAP", "FVG", "local sweep").
+// @field lastSigBar Bar of the last continuation signal on this side.
+export type Cont
+    int    dir
+    int    touchBar
+    float  pbExt
+    string zones = ""
+    int    lastSigBar
+
+// @type Context used by the v2 score.
+// @field h5State 5M structure state (+1 / -1 / 0).
+// @field trendTag HTF trend tag of the setup direction (+1 / 0 / -1).
+// @field alignCode HTF alignment code.
+// @field vwap VWAP at the signal bar.
+// @field regime +1 trending up, -1 trending down, 0 ranging.
+// @field cvdAgree Estimated CVD over the last bars moved in the setup direction.
+export type V2Ctx
+    int   h5State
+    int   trendTag
+    int   alignCode
+    float vwap
+    int   regime
+    bool  cvdAgree
+
+// @type One signal (all models, legacy included), with its plan and live status.
+// @field id Setup ID, e.g. LONG-E-261215-0947-PDL. One signal per ID.
+// @field model 0 legacy · 1 EARLY · 2 CONFIRMED · 3 CONTINUATION.
+// @field dir +1 long, -1 short.
+// @field entry Entry (signal close; the order fills at the next bar's open).
+// @field stop Structural stop.
+// @field riskPts Risk in points.
+// @field tp1 TP1.
+// @field tp2 TP2.
+// @field tp1Name TP1 source.
+// @field tp2Name TP2 source.
+// @field rr1 TP1 reward / risk.
+// @field rr2 TP2 reward / risk.
+// @field qty Contracts from the $ risk.
+// @field score Confidence 0..100 (priors, not a probability).
+// @field grade 3 A+ · 2 A · 1 B.
+// @field trendTag HTF trend tag (+1 / 0 / -1).
+// @field stopNote Where the stop sits and why.
+// @field scoreTxt Score breakdown.
+// @field reason Checklist of why the signal is valid.
+// @field bar Signal bar index.
+// @field t Signal bar time.
+// @field status 0 open · 1 TP1 hit (stop to entry) · 2 TP2 hit · -1 stopped · -2 break-even after TP1 · 3 timed out.
+export type Sig
+    string id
+    int    model
+    int    dir
+    float  entry
+    float  stop
+    float  riskPts
+    float  tp1
+    float  tp2
+    string tp1Name  = ""
+    string tp2Name  = ""
+    float  rr1
+    float  rr2
+    int    qty      = 0
+    int    score    = 0
+    int    grade    = 0
+    int    trendTag = 0
+    string stopNote = ""
+    string scoreTxt = ""
+    string reason   = ""
+    int    bar
+    int    t
+    int    status   = 0
+
+// @function V2 sweep grade. Penetration, depth versus the session ATR, reclaim speed and rejection; RVOL is NOT a gate (it adds score points later).
+// @param e Resolved sweep event (class 1, 2 or 3).
+// @param p V2Params.
+// @returns [grade (2 strong, 1 acceptable, 0 weak), checklist text]
+export sweepGrade(SweepEvent e, V2Params p) =>
+    float depth = e.side == 1 ? e.extreme - e.level : e.level - e.extreme
+    float dA    = e.atrRef > 0 ? depth / e.atrRef : na
+    bool  rejOk = e.wickPct >= p.wickMin or e.reclaimHalfOk
+    int   age   = e.reclaimAge
+    int   g     = 0
+    if e.cls >= 1 and e.cls <= 3 and not na(age) and not na(dA)
+        if age <= p.strongReclaim and dA <= p.strongDepth and rejOk
+            g := 2
+        else if age <= p.maxReclaim and dA <= p.maxDepth and (rejOk or age <= p.strongReclaim)
+            g := 1
+    string ageT = na(age) ? "none" : str.tostring(age) + " bar(s) " + (age <= p.strongReclaim ? "✓" : age <= p.maxReclaim ? "~" : "✗")
+    string txt  = (g == 2 ? "Strong" : g == 1 ? "Acceptable" : "Weak") + " sweep of " + e.pools + " · reclaim " + ageT + " · depth " + fmtPt(dA) + "×ATR " + (na(dA) ? "" : dA <= p.strongDepth ? "✓" : dA <= p.maxDepth ? "~" : "✗") + " · rejection " + (rejOk ? "✓" : "✗") + " (wick " + str.tostring(e.wickPct * 100, "0") + "%)"
+    [g, txt]
+
+// @function New reversal setup from a graded sweep, armed on the bar the sweep resolved.
+// @param e Sweep event.
+// @param grade Sweep grade.
+// @param gtxt Grade text.
+// @param bi Current bar (the reclaim close).
+// @param fa Approach flow (est.).
+// @param fs Sweep-window flow (est.).
+// @returns Rev in state 1.
+export newRev(SweepEvent e, int grade, string gtxt, int bi, FlowStats fa, FlowStats fs) =>
+    Rev.new(id = str.substring(e.id, 5), dir = e.dir, sw = e, grade = grade, gradeTxt = gtxt, sAtr = e.atrRef, armBar = bi, fApproach = fa, fSweep = fs)
+
+revKill(Rev r, string why, int bi) =>
+    r.state   := -1
+    r.reason  := why
+    r.doneBar := bi
+    -1
+
+// @function Advances a reversal setup by one confirmed bar (or, for the dashboard, a COPY of it by the live bar).
+// @param r Rev.
+// @param b Bar values.
+// @param p V2Params.
+// @param allowEntry false while replaying bars that closed before the setup was armed.
+// @returns 0 nothing · 1 EARLY trigger · 2 CONFIRMED trigger · -1 ended. On 1/2 the caller runs v2Entry.
+export revStep(Rev r, V2Bar b, V2Params p, bool allowEntry) =>
+    int ev = 0
+    int d  = r.dir
+    if r.state == 1 or r.state == 2
+        SweepEvent e  = r.sw
+        float      sA = r.sAtr
+        bool lost = b.bi > e.extremeBar and (d == 1 ? b.l < e.extreme : b.h > e.extreme)
+        if lost
+            ev := revKill(r, "Sweep extreme " + fmtPt(e.extreme) + " taken out", b.bi)
+        else
+            // Evidence, tracked from the sweep extreme on
+            if b.bi >= e.extremeBar and (d == 1 ? b.dispUp : b.dispDn)
+                r.dispSeen := true
+                r.dispBody := na(r.dispBody) ? b.bodyAtr : math.max(r.dispBody, b.bodyAtr)
+            bool fNow = d == 1 ? b.fvgUp : b.fvgDn
+            if fNow and b.bi - 2 >= e.extremeBar
+                float top = d == 1 ? b.fvgUpTop : b.fvgDnTop
+                float bot = d == 1 ? b.fvgUpBot : b.fvgDnBot
+                bool  mid = d == 1 ? b.fvgUpMidDisp : b.fvgDnMidDisp
+                if top - bot >= math.max(p.fvgMinTicks * syminfo.mintick, p.fvgMinAtr * b.atr) and (na(r.fvgBar) or mid or not r.fvgDisp)
+                    r.fvgTop  := top
+                    r.fvgBot  := bot
+                    r.fvgBar  := b.bi
+                    r.fvgDisp := mid
+            if na(r.ifvgTop)
+                float oTop = d == 1 ? b.bearFvgTop : b.bullFvgTop
+                float oBot = d == 1 ? b.bearFvgBot : b.bullFvgBot
+                if not na(oTop) and not na(oBot) and (d == 1 ? b.c > oTop : b.c < oBot)
+                    r.ifvgTop := oTop
+                    r.ifvgBot := oBot
+            float sl2 = d == 1 ? b.swLo : b.swHi
+            int   sb2 = d == 1 ? b.swLoBar : b.swHiBar
+            if not na(sl2) and not na(sb2) and sb2 > e.extremeBar and (d == 1 ? sl2 > e.extreme : sl2 < e.extreme)
+                r.altStop := sl2
+            // MSS: close beyond the nearest swing against the move (the swing before the sweep, or a closer one formed after the extreme)
+            if r.state == 1
+                float lv = d == 1 ? b.swHi : b.swLo
+                int   lb = d == 1 ? b.swHiBar : b.swLoBar
+                if not na(lv) and not na(lb)
+                    if na(r.mssLevel)
+                        r.mssLevel  := lv
+                        r.mssLvlBar := lb
+                    else if lb != r.mssLvlBar and lb > e.extremeBar and (d == 1 ? lv < r.mssLevel : lv > r.mssLevel)
+                        r.mssLevel  := lv
+                        r.mssLvlBar := lb
+                bool brk = not na(r.mssLevel) and b.bi > e.extremeBar and (d == 1 ? b.c > r.mssLevel : b.c < r.mssLevel)
+                if brk
+                    r.mssBar := b.bi
+                    r.state  := 2
+                    r.mssMom := (d == 1 ? b.c > b.o : b.c < b.o) and math.abs(b.c - b.o) >= p.momBody * sA
+                    if not na(r.fvgBar)
+                        r.zoneTop  := r.fvgTop
+                        r.zoneBot  := r.fvgBot
+                        r.zoneName := "FVG"
+                    else if not na(r.ifvgTop)
+                        r.zoneTop  := r.ifvgTop
+                        r.zoneBot  := r.ifvgBot
+                        r.zoneName := "IFVG"
+                    else
+                        r.zoneTop  := d == 1 ? r.mssLevel + 0.10 * sA : r.mssLevel + 0.25 * sA
+                        r.zoneBot  := d == 1 ? r.mssLevel - 0.25 * sA : r.mssLevel - 0.10 * sA
+                        r.zoneName := "MSS level"
+                else if b.bi - e.extremeBar >= p.mssWindow
+                    ev := revKill(r, "No MSS within " + str.tostring(p.mssWindow) + " bars of the sweep (needed a close " + (d == 1 ? "above " : "below ") + fmtPt(r.mssLevel) + ")", b.bi)
+            // EARLY: reclaim held + an early reversal bar, within earlyWindow bars of the reclaim
+            if ev == 0 and not r.earlyDone and b.bi >= r.armBar
+                if b.bi - r.armBar > p.earlyWindow
+                    r.earlyDone := true
+                else if allowEntry
+                    float rng   = b.h - b.l
+                    float body  = math.abs(b.c - b.o)
+                    bool  held  = d == 1 ? b.c > e.level : b.c < e.level
+                    bool  micro = (d == 1 ? b.c > b.ph and b.c > b.o : b.c < b.pl and b.c < b.o) and body >= p.earlyBody * sA
+                    float wick  = d == 1 ? math.min(b.o, b.c) - b.l : b.h - math.max(b.o, b.c)
+                    bool  rej   = rng > 0 and wick / rng >= p.earlyWick and (d == 1 ? b.c >= b.l + rng * 2.0 / 3.0 : b.c <= b.h - rng * 2.0 / 3.0)
+                    bool  disp  = d == 1 ? b.dispUp : b.dispDn
+                    if held and (micro or rej or disp)
+                        ev := 1
+            // CONFIRMED: momentum close on the MSS bar, or retest of the zone + favourable close
+            if ev != -1 and r.state == 2
+                if b.bi == r.mssBar
+                    if r.mssMom and allowEntry
+                        ev := 2
+                else
+                    bool lostZ = d == 1 ? b.c < r.zoneBot : b.c > r.zoneTop
+                    if lostZ
+                        ev := revKill(r, r.zoneName + " " + fmtPt(r.zoneBot) + "–" + fmtPt(r.zoneTop) + " lost: close beyond it before an entry", b.bi)
+                    else if b.bi - r.mssBar > p.retestExpiry
+                        ev := revKill(r, "No retest of the " + r.zoneName + " within " + str.tostring(p.retestExpiry) + " bars of the MSS", b.bi)
+                    else
+                        bool touch = d == 1 ? b.l <= r.zoneTop : b.h >= r.zoneBot
+                        if touch
+                            if na(r.touchBar)
+                                r.touchBar := b.bi
+                            float rng2 = b.h - b.l
+                            bool  good = d == 1 ? (b.c > b.o or b.c >= b.l + 0.5 * rng2) : (b.c < b.o or b.c <= b.h - 0.5 * rng2)
+                            if good and allowEntry
+                                ev := 2
+    ev
+
+// @function What a reversal setup still needs (dashboard text).
+// @param r Rev.
+// @param lastH High of the last closed bar.
+// @param lastL Low of the last closed bar.
+// @param bi Current bar index.
+// @param p V2Params.
+// @returns Text, one or two lines.
+export revWhy(Rev r, float lastH, float lastL, int bi, V2Params p) =>
+    int    d = r.dir
+    string s = ""
+    if r.state == 1
+        string early = r.earlyDone ? "" : "EARLY: close " + (d == 1 ? "> " + fmtPt(lastH) : "< " + fmtPt(lastL)) + " with body ≥ " + fmtPt(p.earlyBody * r.sAtr) + " pt, or a rejection bar (" + str.tostring(math.max(0, p.earlyWindow - (bi - r.armBar))) + " bar(s) left)"
+        string conf  = "CONFIRMED: MSS needs a close " + (d == 1 ? "> " : "< ") + fmtPt(r.mssLevel) + " (" + str.tostring(math.max(0, p.mssWindow - (bi - r.sw.extremeBar))) + " bars left)"
+        s := early == "" ? conf : early + "\n" + conf
+    else if r.state == 2
+        s := "CONFIRMED: MSS ✓ → retest " + r.zoneName + " " + fmtPt(r.zoneBot) + "–" + fmtPt(r.zoneTop) + ", then a " + (d == 1 ? "bullish" : "bearish") + " close (" + str.tostring(math.max(0, p.retestExpiry - (bi - r.mssBar))) + " bars left)"
+    s
+
+zoneAdd(string z, string n) => str.contains(z, n) ? z : z == "" ? n : z + " + " + n
+
+// @function Advances a continuation state by one confirmed bar (or a COPY by the live bar).
+// @param c Cont.
+// @param b Bar values.
+// @param p V2Params.
+// @param biasOk Bias established in c.dir (5M structure, VWAP side, HTF not opposite).
+// @param touchVw The bar traded into the VWAP band.
+// @param touchFvg The bar traded into an open FVG in c.dir.
+// @param touchLiq The bar swept a local / 1M swing pool against c.dir and closed back.
+// @param pbDepth Distance from the recent extreme (20 bars) to this bar's low (high for shorts).
+// @param vwap VWAP.
+// @param structLvl 5M swing that invalidates the trend (last 5M swing low for longs).
+// @param allowEntry false while warming up.
+// @returns 0 nothing · 1 CONTINUATION trigger (caller runs v2Entry).
+export contStep(Cont c, V2Bar b, V2Params p, bool biasOk, bool touchVw, bool touchFvg, bool touchLiq, float pbDepth, float vwap, float structLvl, bool allowEntry) =>
+    int ev = 0
+    int d  = c.dir
+    bool broken = not na(structLvl) and (d == 1 ? b.l < structLvl : b.h > structLvl)
+    if not biasOk or broken
+        c.touchBar := na
+        c.pbExt    := na
+        c.zones    := ""
+    else
+        bool anyT = (touchVw or touchFvg or touchLiq) and not na(pbDepth) and pbDepth >= p.pbMinAtr * b.sAtr
+        if anyT
+            if na(c.touchBar) or b.bi - c.touchBar > p.pbWindow
+                c.zones := ""
+                c.pbExt := na
+            c.touchBar := b.bi
+            if touchVw
+                c.zones := zoneAdd(c.zones, "VWAP")
+            if touchFvg
+                c.zones := zoneAdd(c.zones, "FVG")
+            if touchLiq
+                c.zones := zoneAdd(c.zones, "local sweep")
+        if not na(c.touchBar) and b.bi - c.touchBar <= p.pbWindow
+            c.pbExt := na(c.pbExt) ? (d == 1 ? b.l : b.h) : d == 1 ? math.min(c.pbExt, b.l) : math.max(c.pbExt, b.h)
+            bool trig = (d == 1 ? b.c > b.ph and b.c > b.o and b.c > vwap : b.c < b.pl and b.c < b.o and b.c < vwap) and math.abs(b.c - b.o) >= p.contBody * b.sAtr
+            bool cool = na(c.lastSigBar) or b.bi - c.lastSigBar > p.contCooldown
+            if trig and cool and allowEntry
+                ev := 1
+        else if not na(c.touchBar)
+            c.touchBar := na
+            c.pbExt    := na
+            c.zones    := ""
+    ev
+
+// @function What a continuation still needs (dashboard text).
+// @param c Cont.
+// @param biasOk Bias established.
+// @param biasWhy Why the bias is not established.
+// @param lastH High of the last closed bar.
+// @param lastL Low of the last closed bar.
+// @param pbDepth Current pullback depth.
+// @param sAtr Session ATR.
+// @param bi Current bar index.
+// @param p V2Params.
+// @returns Text.
+export contWhy(Cont c, bool biasOk, string biasWhy, float lastH, float lastL, float pbDepth, float sAtr, int bi, V2Params p) =>
+    int    d = c.dir
+    string s = ""
+    if not biasOk
+        s := "CONTINUATION ✗ " + biasWhy
+    else if na(c.touchBar)
+        s := "CONTINUATION: trend ✓ → wait for a pullback into VWAP / FVG / local " + (d == 1 ? "low" : "high") + " (pullback " + fmtPt(sAtr > 0 ? pbDepth / sAtr : na) + "×ATR, need " + fmtPt(p.pbMinAtr) + ")"
+    else
+        s := "CONTINUATION: in zone (" + c.zones + ") → close " + (d == 1 ? "> " + fmtPt(lastH) : "< " + fmtPt(lastL)) + " with body ≥ " + fmtPt(p.contBody * sAtr) + " pt (" + str.tostring(math.max(0, p.pbWindow - (bi - c.touchBar))) + " bars left)"
+    s
+
+// @function Builds the trade plan: structural stop, risk limits, room to the nearest opposing pool, TP1 / TP2, size. No signal when there is no logical stop or not enough room.
+// @param model 1 / 2 / 3.
+// @param dir +1 / -1.
+// @param id Signal ID.
+// @param entry Entry price (signal close).
+// @param anchor Stop anchor (sweep extreme, or pullback extreme).
+// @param altAnchor Tighter structural anchor (na allowed): used only if the main stop is too wide.
+// @param anchorName Name of the anchor for the plan text.
+// @param atr 1m ATR.
+// @param sAtr Session ATR.
+// @param targets Pools on the target side (high pools for longs). Local pools are ignored.
+// @param p V2Params.
+// @param bi Bar index.
+// @param t Bar time.
+// @returns [Sig or na, rejection text ("" when a Sig is returned)]
+export v2Entry(int model, int dir, string id, float entry, float anchor, float altAnchor, string anchorName, float atr, float sAtr, array<Pool> targets, V2Params p, int bi, int t) =>
+    float  buf  = math.max(p.stopTicks * syminfo.mintick, p.stopAtr * atr)
+    float  stop = dir == 1 ? anchor - buf : anchor + buf
+    float  r    = dir == 1 ? entry - stop : stop - entry
+    string note = "beyond the " + anchorName + " " + fmtPt(anchor)
+    if (na(r) or r > p.maxRAtr * sAtr) and not na(altAnchor)
+        float s2 = dir == 1 ? altAnchor - buf : altAnchor + buf
+        float r2 = dir == 1 ? entry - s2 : s2 - entry
+        if r2 > 0 and r2 <= p.maxRAtr * sAtr
+            stop := s2
+            r    := r2
+            note := "beyond the swing formed after the sweep " + fmtPt(altAnchor) + " (the " + anchorName + " stop was too wide)"
+    Sig    out = na
+    string why = ""
+    if na(r) or r <= 0
+        why := "No logical stop: the entry is already beyond the " + anchorName
+    else if r > p.maxRAtr * sAtr
+        why := "Risk " + fmtPt(r) + " pt = " + fmtPt(r / sAtr) + "×ATR is above " + fmtPt(p.maxRAtr) + "×ATR: stop too wide"
+    else if r < p.minRAtr * atr
+        why := "Risk " + fmtPt(r) + " pt is below " + fmtPt(p.minRAtr) + "×ATR: stop inside the noise"
+    else
+        float  opp  = na
+        string oppN = ""
+        for q in targets
+            if q.kind >= 1 and (dir == 1 ? q.level > entry : q.level < entry)
+                if na(opp) or math.abs(q.level - entry) < math.abs(opp - entry)
+                    opp  := q.level
+                    oppN := poolName(q.kind, q.side, q.count)
+        float roomR = na(opp) ? na : math.abs(opp - entry) / r
+        if not na(roomR) and roomR < p.minRoomR
+            why := "No room: " + oppN + " is only " + fmtPt(roomR) + "R away (need " + fmtPt(p.minRoomR) + "R)"
+        else
+            float  tp1 = entry + dir * p.tp1R * r
+            string n1  = fmtPt(p.tp1R) + "R"
+            if not na(roomR) and roomR < p.tp2R
+                tp1 := opp
+                n1  := oppN
+            float  need2 = math.max(p.tp2R * r, math.abs(tp1 - entry) + 0.5 * r)
+            float  tp2   = na
+            string n2    = ""
+            for q in targets
+                float dq = dir * (q.level - entry)
+                if q.kind >= 1 and dq >= need2 and (na(tp2) or dq < dir * (tp2 - entry))
+                    tp2 := q.level
+                    n2  := poolName(q.kind, q.side, q.count)
+            if na(tp2)
+                tp2 := entry + dir * need2
+                n2  := fmtPt(need2 / r) + "R"
+            out := Sig.new(id = id, model = model, dir = dir, entry = entry, stop = stop, riskPts = r, tp1 = tp1, tp2 = tp2, tp1Name = n1, tp2Name = n2, rr1 = math.abs(tp1 - entry) / r, rr2 = math.abs(tp2 - entry) / r, qty = math.min(p.maxQty, int(math.floor(p.riskUsd / (r * p.pointValue)))), stopNote = note, bar = bi, t = t)
+    [out, why]
+
+// @function V2 confidence score, 0..100. PRIORS, uncalibrated, NOT a win probability. A missing optional item lowers the score; it never blocks the trade on its own.
+// @param s Signal with its plan.
+// @param r Reversal setup (models 1-2), na for continuation.
+// @param zones Continuation zones touched ("" for models 1-2).
+// @param trigBody Trigger-bar body in session ATR.
+// @param x V2Ctx.
+// @param p V2Params.
+// @returns [score, breakdown]
+export scoreV2(Sig s, Rev r, string zones, float trigBody, V2Ctx x, V2Params p) =>
+    int    d  = s.dir
+    int    sc = 0
+    string tx = "Confidence (priors, not a probability)"
+    if s.model <= 2 and not na(r)
+        SweepEvent e = r.sw
+        int g = r.grade == 2 ? 20 : 12
+        sc += g
+        tx := addPts(tx, (r.grade == 2 ? "strong" : "acceptable") + " sweep", g)
+        int k  = e.kind
+        int pk = k >= 8 ? 10 : k >= 4 ? 8 : k == 3 ? 7 : k == 2 ? 5 : k == 1 ? 3 : 2
+        sc += pk
+        tx := addPts(tx, "pool " + poolName(e.kind, e.side, 1), pk)
+        if e.nPools >= 2
+            sc += 4
+            tx := addPts(tx, "pool confluence x" + str.tostring(e.nPools), 4)
+        int dp = r.dispSeen ? 10 : trigBody >= 0.8 ? 6 : 0
+        if dp > 0
+            sc += dp
+            tx := addPts(tx, r.dispSeen ? "displacement candle" : "strong trigger bar", dp)
+        if not na(r.mssBar)
+            sc += 10
+            tx := addPts(tx, "MSS confirmed", 10)
+        if not na(r.fvgBar) or not na(r.ifvgTop)
+            sc += 6
+            tx := addPts(tx, not na(r.fvgBar) ? "FVG in the move" : "IFVG reclaimed", 6)
+        int stS = na(r.fSweep) ? 0 : r.fSweep.state * d
+        int stA = na(r.fApproach) ? 0 : r.fApproach.state * d
+        int best = math.max(stS, stA)
+        int fl = best >= 3 ? 6 : best == 2 ? 3 : stS == -2 ? -4 : 0
+        if fl != 0
+            sc += fl
+            tx := addPts(tx, "sweep flow (est.)", fl)
+        int rv = na(e.rvolMax) ? 0 : e.rvolMax >= 1.5 ? 5 : e.rvolMax >= 1.0 ? 3 : 0
+        if rv > 0
+            sc += rv
+            tx := addPts(tx, "sweep RVOL " + fmtPt(e.rvolMax), rv)
+        int s5 = x.h5State == d ? 8 : x.h5State == -d ? -4 : 0
+        if s5 != 0
+            sc += s5
+            tx := addPts(tx, s5 > 0 ? "5M structure agrees" : "5M structure against", s5)
+        int rg = x.regime == 0 ? 5 : x.regime == -d ? -5 : 0
+        if rg != 0
+            sc += rg
+            tx := addPts(tx, rg > 0 ? "ranging market (suits reversals)" : "against a trending market", rg)
+        bool withVw = not na(x.vwap) and (d == 1 ? s.entry > x.vwap : s.entry < x.vwap)
+        bool vwTgt  = not na(x.vwap) and not withVw and math.abs(x.vwap - s.entry) >= 1.5 * s.riskPts
+        if withVw or vwTgt
+            int vp = withVw ? 6 : 4
+            sc += vp
+            tx := addPts(tx, withVw ? "entry on the VWAP side" : "VWAP is a target ≥ 1.5R away", vp)
+    else
+        int zp = str.contains(zones, "local sweep") ? 16 : str.contains(zones, "FVG") or str.contains(zones, "VWAP") ? 14 : 0
+        sc += zp
+        tx := addPts(tx, "pullback into " + zones, zp)
+        int nz = (str.contains(zones, "VWAP") ? 1 : 0) + (str.contains(zones, "FVG") ? 1 : 0) + (str.contains(zones, "local sweep") ? 1 : 0)
+        if nz >= 2
+            sc += 6
+            tx := addPts(tx, "zone confluence", 6)
+        if trigBody >= 0.8
+            sc += 6
+            tx := addPts(tx, "strong resumption bar", 6)
+        sc += 20
+        tx := addPts(tx, "5M structure + VWAP side (required)", 20)
+        int rg = x.regime == d ? 8 : x.regime == -d ? -5 : 0
+        if rg != 0
+            sc += rg
+            tx := addPts(tx, rg > 0 ? "trending market" : "1M tape trending against", rg)
+    int ht = x.trendTag == 1 ? (x.alignCode == 3 ? 10 : 6) : x.trendTag == -1 ? -4 : 0
+    if ht != 0
+        sc += ht
+        tx := addPts(tx, ht > 0 ? "with the HTF bias" : "against the HTF bias", ht)
+    if x.cvdAgree
+        sc += 5
+        tx := addPts(tx, "est. CVD agrees (last 5 bars)", 5)
+    if s.rr2 >= 3
+        sc += 5
+        tx := addPts(tx, "TP2 ≥ 3R", 5)
+    if s.model == 1
+        sc -= p.earlyPenalty
+        tx := addPts(tx, "early: structure not confirmed yet", -p.earlyPenalty)
+    sc := math.max(0, math.min(100, sc))
+    [sc, tx]
+
+// @function Grade from a score.
+// @param sc Score.
+// @param p V2Params.
+// @returns 3 A+ · 2 A · 1 B · 0 below minimum.
+export gradeOf(int sc, V2Params p) =>
+    int g = sc >= p.scoreAp ? 3 : sc >= p.scoreA ? 2 : sc >= p.scoreB ? 1 : 0
+    g
+
+// @function Grade text.
+// @param g Grade.
+// @returns "A+", "A", "B" or "—".
+export gradeText(int g) =>
+    string s = g == 3 ? "A+" : g == 2 ? "A" : g == 1 ? "B" : "—"
+    s
+
+// @function Model text.
+// @param m Model code.
+// @returns Text.
+export modelText(int m) =>
+    string s = m == 1 ? "EARLY" : m == 2 ? "CONFIRMED" : m == 3 ? "CONTINUATION" : "LEGACY"
+    s
+
+// @function Signal status text.
+// @param st Status code.
+// @returns Text.
+export sigStatusText(int st) =>
+    string s = switch st
+        1  => "TP1 hit · stop at entry"
+        2  => "TP2 hit ✓"
+        -1 => "stopped ✗"
+        -2 => "TP1 ✓ then break-even"
+        3  => "timed out"
+        => "running"
+    s
+
+// @function Follows a signal bar by bar (from the bar after the signal; the order fills at that bar's open). Stop is checked first when a bar touches both (conservative).
+// @param s Signal.
+// @param h Bar high.
+// @param l Bar low.
+// @param bi Bar index.
+// @param maxBars Bars before an open signal is marked timed out.
+// @returns Status code.
+export sigTrack(Sig s, float h, float l, int bi, int maxBars) =>
+    if (s.status == 0 or s.status == 1) and bi > s.bar
+        int   d    = s.dir
+        float stp  = s.status == 1 ? s.entry : s.stop
+        bool  hitS = d == 1 ? l <= stp : h >= stp
+        bool  hit1 = d == 1 ? h >= s.tp1 : l <= s.tp1
+        bool  hit2 = d == 1 ? h >= s.tp2 : l <= s.tp2
+        if hitS
+            s.status := s.status == 1 ? -2 : -1
+        else if hit2
+            s.status := 2
+        else if hit1 and s.status == 0
+            s.status := 1
+        else if bi - s.bar >= maxBars
+            s.status := 3
+    s.status
 
 // Library preview output (not used by importers).
 plot(close, "Library preview", display = display.none)
