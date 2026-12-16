@@ -1,6 +1,6 @@
 # Clyde
 
-MNQ (1m) multi-engine TradingView indicator, built phase by phase in Pine Script v6. v2 adds three entry models (EARLY, CONFIRMED, CONTINUATION) with A+/A/B grades; v3 adds automatic ORH/ORL (09:30–09:45 New York) on every timeframe, ORB and OR-false-break entries, a daily bias (news + live yields, dollar, semis), news-release protection and Morocco local time everywhere. The legacy engine stays selectable for comparison. Not yet compiled or backtested on TradingView.
+MNQ (1m) multi-engine TradingView indicator, built phase by phase in Pine Script v6. v2 adds three entry models (EARLY, CONFIRMED, CONTINUATION) with A+/A/B grades; v3 adds automatic ORH/ORL (09:30–09:45 New York) on every timeframe, ORB and OR-false-break entries, a daily bias (news + live yields, dollar, semis), news-release protection and Morocco local time everywhere. v3.1 fixes the compile errors: the script was over TradingView's limit of 550 code scopes, so the v1 legacy engine was taken out (old vs new now runs against `pine/archive/MNQ_Strategy_v1_SingleFile.pine`). Not yet backtested on TradingView.
 
 - `pine/MNQ_Engine_SingleFile.pine`: **paste this one** (library built in, works on any plan incl. Essential). Full engine on 1m; view-only (HTF bias + levels) above 1m
 - `pine/MNQCore.pine`: shared detection library (source of truth)

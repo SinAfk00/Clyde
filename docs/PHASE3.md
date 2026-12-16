@@ -51,7 +51,7 @@ Every event has an **ID** (e.g. `BULL-261215-0947-PDL`) and a ✓/✗ checklist 
 - Absorption has a 10-bar cooldown per pool and ignores plain swing pools by default.
 
 ## Exit test
-Setup: a 1m MNQ1! chart on the full Globex session, chart timezone New York. Turn on **Log liquidity pools & events**. Open the Data Window and Pine Logs.
+Setup: a 1m MNQ1! chart on the full Globex session, chart timezone New York. Open the Data Window. (v3.1 removed the "Log liquidity pools & events" option: check pools and sweeps on the chart labels and their tooltips.)
 
 1. **Prior day / week levels.** Open a second MNQ1! chart on D, then on W. The PDH/PDL and PWH/PWL values in the `[POOL] new` log lines must equal the previous D / W candle's high/low. They are created at 18:00 ET (daily) and Sunday 18:00 ET (weekly).
 2. **Session levels.** For one day, measure the high/low between 18:00–02:00, 02:00–08:00, 09:30–16:00 and 09:30–09:45. They must match the Asia / London / NY / OR pool values in the log. Each pool must be logged exactly at 02:00 / 08:00 / 16:00 / 09:45, never earlier.

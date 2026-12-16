@@ -32,7 +32,7 @@ Files:
 
 ## Exit test
 ### Test 1: no value changes before its HTF bar closes (Bar Replay)
-1. Indicator settings → Exit test: **Show HTF bar boundaries = 4H**, **Log every HTF update = on**. Open the **Data Window** (right sidebar) and **Pine Logs** (Pine Editor → ⋯ → Pine Logs).
+1. Indicator settings → Exit test: **Show HTF bar boundaries = 4H**, **Lookahead self-check = on** (v3.1: it writes to Pine Logs only if a violation is found; the per-update log was removed). Open the **Data Window** (right sidebar) and **Pine Logs** (Pine Editor → ⋯ → Pine Logs).
 2. Chart settings → Symbol → Timezone = (UTC-5) New York, so chart times read in ET.
 3. Bar Replay → pick a start around **09:45 ET** on a recent weekday. Step forward one bar at a time (Shift+→).
 4. On every 1m bar from 09:45 to 09:59, the dashboard's 4H "HTF bar closed" cell must read **06:00**, and the Data Window "b 4H" / "S 4H" must not change.

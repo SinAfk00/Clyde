@@ -90,7 +90,6 @@ htfEngine(simple int pivotLen, simple int staleBars, simple int emaFastLen, simp
     float atr  = ta.atr(atrLen)
     float ph   = ta.pivothigh(high, pivotLen, pivotLen)
     float pl   = ta.pivotlow(low, pivotLen, pivotLen)
-
     // Swing memory
     var float lastSH     = na
     var float prevSH     = na
@@ -102,13 +101,11 @@ htfEngine(simple int pivotLen, simple int staleBars, simple int emaFastLen, simp
     var int   lastSLBar  = na
     var int   lastSLTime = na
     var bool  slBroken   = true
-
     // Structure memory
     var int  state        = 0
     var int  lastBosBar   = na
     var bool lastBosDisp  = false
     var bool lastBosChoch = false
-
     // 1) BOS: this bar's close against swing levels known BEFORE this bar.
     //    Each swing can be broken once; a new swing re-arms the level.
     bool bigBody = math.abs(close - open) >= dispMult * atr
@@ -121,7 +118,6 @@ htfEngine(simple int pivotLen, simple int staleBars, simple int emaFastLen, simp
         dnBreak  := not upBreak
         shBroken := true
         slBroken := true
-
     int   bosEvt      = 0
     float bosLevel    = na
     int   bosFromTime = na
@@ -143,7 +139,6 @@ htfEngine(simple int pivotLen, simple int staleBars, simple int emaFastLen, simp
         slBroken     := true
         lastBosBar   := bar_index
         lastBosDisp  := bigBody
-
     // 2) Register swings confirmed on this bar (the pivot bar is pivotLen bars back).
     if not na(ph)
         prevSH     := lastSH
@@ -157,7 +152,6 @@ htfEngine(simple int pivotLen, simple int staleBars, simple int emaFastLen, simp
         lastSLBar  := bar_index - pivotLen
         lastSLTime := time[pivotLen]
         slBroken   := false
-
     // 3) Scores
     int   barsSince = na(lastBosBar) ? na : bar_index - lastBosBar
     bool  stale     = state != 0 and barsSince > staleBars
@@ -168,9 +162,15 @@ htfEngine(simple int pivotLen, simple int staleBars, simple int emaFastLen, simp
     float t         = math.max(-1.0, math.min(1.0, (emaF - emaS) / (trendAtrMult * atr)))
     float wSum      = wStruct + wTrend
     float b         = wSum > 0 ? (wStruct * s + wTrend * t) / wSum : na
-
     // 4) Return the CLOSED bar only (the [1] of the expr[1] + lookahead_on pattern).
     [b[1], s[1], t[1], state[1], bosEvt[1], bosLevel[1], bosFromTime[1], barsSince[1], lastBosDisp[1], lastBosChoch[1], stale[1], contra[1], lastSH[1], lastSL[1], time[1], time_close[1]]
+
+
+
+
+
+
+
 
 // @function Puts one timeframe bias into a class.
 // @param b Timeframe bias b_k.
@@ -201,16 +201,8 @@ combine(float b4, float b1, float b30, float w4, float w1, float w30) =>
 alignment(int c4, int c1, int c30) =>
     int nBull = (c4 == 1 ? 1 : 0) + (c1 == 1 ? 1 : 0) + (c30 == 1 ? 1 : 0)
     int nBear = (c4 == -1 ? 1 : 0) + (c1 == -1 ? 1 : 0) + (c30 == -1 ? 1 : 0)
-    int code = 1
-    int dir  = 0
-    if nBull > 0 and nBear > 0
-        code := 0
-    else if nBull == 3 or nBear == 3
-        code := 3
-        dir  := nBull == 3 ? 1 : -1
-    else if nBull == 2 or nBear == 2
-        code := 2
-        dir  := nBull == 2 ? 1 : -1
+    int code  = nBull > 0 and nBear > 0 ? 0 : nBull == 3 or nBear == 3 ? 3 : nBull == 2 or nBear == 2 ? 2 : 1
+    int dir   = code == 3 ? (nBull == 3 ? 1 : -1) : code == 2 ? (nBull == 2 ? 1 : -1) : 0
     [code, dir]
 
 // @function Combined bias label.
@@ -222,17 +214,8 @@ alignment(int c4, int c1, int c30) =>
 // @param strongThr Strong threshold (0.60).
 // @returns +2 Strong Bullish, +1 Bullish, 0 Neutral, -1 Bearish, -2 Strong Bearish.
 biasLabel(float B, int alignCode, int alignDir, int c30, float thr, float strongThr) =>
-    int lbl = 0
-    if na(B)
-        lbl := 0
-    else if alignCode == 3 and alignDir == 1 and B >= strongThr
-        lbl := 2
-    else if alignCode == 3 and alignDir == -1 and B <= -strongThr
-        lbl := -2
-    else if (alignCode == 3 or alignCode == 2) and alignDir == 1 and B >= thr and c30 != -1
-        lbl := 1
-    else if (alignCode == 3 or alignCode == 2) and alignDir == -1 and B <= -thr and c30 != 1
-        lbl := -1
+    bool al2 = alignCode == 3 or alignCode == 2
+    int  lbl = na(B) ? 0 : alignCode == 3 and alignDir == 1 and B >= strongThr ? 2 : alignCode == 3 and alignDir == -1 and B <= -strongThr ? -2 : al2 and alignDir == 1 and B >= thr and c30 != -1 ? 1 : al2 and alignDir == -1 and B <= -thr and c30 != 1 ? -1 : 0
     lbl
 
 // @function The full combined bias in one call (used by the indicator and the strategy).
@@ -262,15 +245,6 @@ trendTag(int setupDir, int biasLbl) =>
     int tag = biasLbl == 0 or setupDir == 0 ? 0 : (biasLbl > 0) == (setupDir > 0) ? 1 : -1
     tag
 
-// @function Premium/discount position inside a dealing range. Display only.
-// @param px Price.
-// @param rangeHigh Range high.
-// @param rangeLow Range low.
-// @returns p = (px - low) / (high - low). Below 0 or above 1 means outside the range. na if the range is invalid.
-premiumDiscount(float px, float rangeHigh, float rangeLow) =>
-    float p = not na(rangeHigh) and not na(rangeLow) and rangeHigh > rangeLow ? (px - rangeLow) / (rangeHigh - rangeLow) : na
-    p
-
 // ─── Text helpers ───────────────────────────────────────────────────────────
 
 // @function Text for a bias label code.
@@ -278,13 +252,6 @@ premiumDiscount(float px, float rangeHigh, float rangeLow) =>
 // @returns Label text.
 biasLabelText(int lbl) =>
     string s = lbl == 2 ? "Strong Bullish" : lbl == 1 ? "Bullish" : lbl == -1 ? "Bearish" : lbl == -2 ? "Strong Bearish" : "Neutral"
-    s
-
-// @function Text for a per-timeframe class.
-// @param c +1 / 0 / -1
-// @returns Class text.
-classText(int c) =>
-    string s = c == 1 ? "Bullish" : c == -1 ? "Bearish" : "Neutral"
     s
 
 // @function Text for an alignment result.
@@ -301,14 +268,6 @@ alignmentText(int code, int dir) =>
 // @returns Tag text.
 trendTagText(int tag) =>
     string s = tag == 1 ? "With-trend" : tag == -1 ? "Countertrend" : "Neutral"
-    s
-
-// @function Premium/discount zone text. Display only.
-// @param p Value from premiumDiscount().
-// @param eqBand Half-width of the equilibrium band around 0.5 (0.05).
-// @returns Zone text.
-pdZoneText(float p, float eqBand) =>
-    string s = na(p) ? "n/a" : p > 1 ? "Above range" : p < 0 ? "Below range" : p > 0.5 + eqBand ? "Premium" : p < 0.5 - eqBand ? "Discount" : "Equilibrium"
     s
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -438,44 +397,21 @@ prevBarRange() =>
 // @returns Name such as PDH, Asia L, EQH x3.
 poolName(int kind, int side, int count) =>
     string hl = side == 1 ? "H" : "L"
-    string s = switch kind
-        10 => side == 1 ? "ONH" : "ONL"
-        9 => side == 1 ? "PWH" : "PWL"
-        8 => side == 1 ? "PDH" : "PDL"
-        7 => "NY " + hl
-        6 => "London " + hl
-        5 => "Asia " + hl
-        4 => "OR " + hl
-        3 => (side == 1 ? "EQH x" : "EQL x") + str.tostring(count)
-        2 => "5M S" + hl
-        0 => "Local " + hl
-        => "1M S" + hl
+    string s = kind == 10 ? "ON" + hl : kind == 9 ? "PW" + hl : kind == 8 ? "PD" + hl : kind == 7 ? "NY " + hl : kind == 6 ? "London " + hl : kind == 5 ? "Asia " + hl : kind == 4 ? "OR " + hl : kind == 3 ? "EQ" + hl + " x" + str.tostring(count) : kind == 2 ? "5M S" + hl : kind == 0 ? "Local " + hl : "1M S" + hl
     s
 
 // @function Sweep class text.
 // @param cls Class code.
 // @returns Text.
 sweepClassText(int cls) =>
-    string s = switch cls
-        1 => "Valid sweep"
-        2 => "Unconfirmed sweep"
-        3 => "Failed breakout"
-        4 => "Breakout continuation"
-        5 => "Potential absorption (volume estimate)"
-        => "Pending"
+    string s = cls == 1 ? "Valid sweep" : cls == 2 ? "Unconfirmed sweep" : cls == 3 ? "Failed breakout" : cls == 4 ? "Breakout continuation" : cls == 5 ? "Potential absorption (volume estimate)" : "Pending"
     s
 
 // @function Short sweep class text for chart labels.
 // @param cls Class code.
 // @returns Short text.
 sweepClassShort(int cls) =>
-    string s = switch cls
-        1 => "✓ Sweep"
-        2 => "? Unconfirmed"
-        3 => "✗ Failed BO"
-        4 => "→ BO cont."
-        5 => "◆ Absorption?"
-        => "… pending"
+    string s = cls == 1 ? "✓ Sweep" : cls == 2 ? "? Unconfirmed" : cls == 3 ? "✗ Failed BO" : cls == 4 ? "→ BO cont." : cls == 5 ? "◆ Absorption?" : "… pending"
     s
 
 fmtPt(float x) => na(x) ? "n/a" : str.tostring(x, "0.00")
@@ -531,36 +467,26 @@ addSwingPool(array<Pool> pools, float level, int side, int kind, int originTime,
     bool notBeyond = side == 1 ? c <= level : c >= level
     if not na(level) and notBeyond
         int hit = -1
-        if pools.size() > 0
-            for i = 0 to pools.size() - 1
-                Pool q = pools.get(i)
-                if q.kind <= 3 and math.abs(q.level - level) <= eqTol
-                    hit := i
-                    break
+        for [i, q] in pools
+            hit := hit < 0 and q.kind <= 3 and math.abs(q.level - level) <= eqTol ? i : hit
         if hit >= 0
-            Pool p = pools.get(hit)
-            if math.abs(p.originTime - originTime) < 300000
-                p.kind  := math.max(p.kind, kind)
-                p.level := side == 1 ? math.max(p.level, level) : math.min(p.level, level)
-                result  := 3
-            else
-                p.level      := side == 1 ? math.max(p.level, level) : math.min(p.level, level)
-                p.count      += 1
-                p.kind       := 3
-                p.originTime := math.min(p.originTime, originTime)
-                p.refreshBar := bi
-                result       := 2
+            Pool p    = pools.get(hit)
+            bool same = math.abs(p.originTime - originTime) < 300000
+            p.level      := side == 1 ? math.max(p.level, level) : math.min(p.level, level)
+            p.kind       := same ? math.max(p.kind, kind) : 3
+            p.count      += same ? 0 : 1
+            p.originTime := same ? p.originTime : math.min(p.originTime, originTime)
+            p.refreshBar := same ? p.refreshBar : bi
+            result       := same ? 3 : 2
         else
             pools.push(newPool(level, side, kind, originTime, bi))
             result := 1
-            int nSw = 0
+            int nSw    = 0
             int oldest = -1
-            for i = 0 to pools.size() - 1
-                Pool q = pools.get(i)
-                if q.kind <= 2
-                    nSw += 1
-                    if oldest < 0 or q.refreshBar < pools.get(oldest).refreshBar
-                        oldest := i
+            for [i, q] in pools
+                bool sw = q.kind <= 2
+                nSw    += sw ? 1 : 0
+                oldest := sw and (oldest < 0 or q.refreshBar < pools.get(oldest).refreshBar) ? i : oldest
             if nSw > maxSwing and oldest >= 0
                 pools.remove(oldest)
     result
@@ -591,26 +517,22 @@ prunePools(array<Pool> pools, int bi, int maxAge1, int maxAge5) =>
 // @param maxLocal Max local pools kept on this side.
 // @returns true if added.
 addLocalPool(array<Pool> pools, float level, int side, int originTime, int bi, float c, float eqTol, int maxLocal) =>
-    bool added = false
+    bool added     = false
     bool notBeyond = side == 1 ? c <= level : c >= level
-    if not na(level) and notBeyond
-        bool dup = false
-        for q in pools
-            if math.abs(q.level - level) <= eqTol
-                dup := true
-                break
-        if not dup
-            pools.push(newPool(level, side, 0, originTime, bi))
-            added := true
-            int n = 0
-            int oldest = -1
-            for i = 0 to pools.size() - 1
-                if pools.get(i).kind == 0
-                    n += 1
-                    if oldest < 0 or pools.get(i).createdBar < pools.get(oldest).createdBar
-                        oldest := i
-            if n > maxLocal and oldest >= 0
-                pools.remove(oldest)
+    bool dup       = false
+    for q in pools
+        dup := dup or math.abs(q.level - level) <= eqTol
+    if not na(level) and notBeyond and not dup
+        pools.push(newPool(level, side, 0, originTime, bi))
+        added := true
+        int n      = 0
+        int oldest = -1
+        for [i, q] in pools
+            bool lc = q.kind == 0
+            n      += lc ? 1 : 0
+            oldest := lc and (oldest < 0 or q.createdBar < pools.get(oldest).createdBar) ? i : oldest
+        if n > maxLocal and oldest >= 0
+            pools.remove(oldest)
     added
 
 // @function Removes local pools (kind 0) older than maxAge bars.
@@ -764,33 +686,27 @@ sweepReason(SweepEvent e, float depth, int reclaimBars, int failBars, float wick
 updateSweep(SweepEvent e, float o, float h, float l, float c, int bi, int t, float rvol, int reclaimBars, int failBars, float wickMin, float minRvol) =>
     bool done = false
     if e.cls == 0
-        bool newExt = na(e.extreme) or (e.side == 1 ? h > e.extreme : l < e.extreme)
-        if newExt
-            float rng  = h - l
-            float wick = e.side == 1 ? h - math.max(o, c) : math.min(o, c) - l
-            e.extreme     := e.side == 1 ? h : l
-            e.extremeBar  := bi
-            e.extremeTime := t
-            e.wickPct     := rng > 0 ? wick / rng : 0.0
-        if not na(rvol)
-            e.rvolMax := na(e.rvolMax) ? rvol : math.max(e.rvolMax, rvol)
+        bool  newExt = na(e.extreme) or (e.side == 1 ? h > e.extreme : l < e.extreme)
+        float rng    = h - l
+        float wick   = e.side == 1 ? h - math.max(o, c) : math.min(o, c) - l
+        e.extreme     := newExt ? (e.side == 1 ? h : l) : e.extreme
+        e.extremeBar  := newExt ? bi : e.extremeBar
+        e.extremeTime := newExt ? t : e.extremeTime
+        e.wickPct     := newExt ? (rng > 0 ? wick / rng : 0.0) : e.wickPct
+        e.rvolMax     := na(rvol) ? e.rvolMax : na(e.rvolMax) ? rvol : math.max(e.rvolMax, rvol)
         int   age     = bi - e.startBar
         float depth   = e.side == 1 ? e.extreme - e.level : e.level - e.extreme
         bool  reclaim = e.side == 1 ? c < e.level : c > e.level
-        if reclaim
-            float mid = (h + l) / 2
-            e.reclaimBar    := bi
-            e.reclaimAge    := age
-            e.reclaimHalfOk := e.side == 1 ? c <= mid : c >= mid
-            bool depthOk = depth <= e.maxDepth
-            bool timeOk  = age <= reclaimBars
-            bool rejOk   = e.wickPct >= wickMin or e.reclaimHalfOk
-            bool rvOk    = minRvol <= 0 or na(e.rvolMax) or e.rvolMax >= minRvol
-            e.cls := depthOk and timeOk ? (rejOk and rvOk ? 1 : 2) : 3
-            done  := true
-        else if age >= failBars
-            e.cls := 4
-            done  := true
+        float mid     = (h + l) / 2
+        e.reclaimBar    := reclaim ? bi : e.reclaimBar
+        e.reclaimAge    := reclaim ? age : e.reclaimAge
+        e.reclaimHalfOk := reclaim ? (e.side == 1 ? c <= mid : c >= mid) : e.reclaimHalfOk
+        bool depthOk = depth <= e.maxDepth
+        bool timeOk  = age <= reclaimBars
+        bool rejOk   = e.wickPct >= wickMin or e.reclaimHalfOk
+        bool rvOk    = minRvol <= 0 or na(e.rvolMax) or e.rvolMax >= minRvol
+        done  := reclaim or age >= failBars
+        e.cls := reclaim ? (depthOk and timeOk ? (rejOk and rvOk ? 1 : 2) : 3) : done ? 4 : e.cls
         if done
             e.resolvedBar  := bi
             e.resolvedTime := t
@@ -812,15 +728,14 @@ updateSweep(SweepEvent e, float o, float h, float l, float c, int bi, int t, flo
 // @returns Pools flagged on this bar.
 takeAbsorption(array<Pool> pools, float h, float l, float c, float eqTol, float minPen, float rvol, float absRvol, int cooldown, bool inclSwings, int bi) =>
     array<Pool> hits = array.new<Pool>()
-    if not na(rvol) and rvol >= absRvol and pools.size() > 0
+    if not na(rvol) and rvol >= absRvol
         for p in pools
             bool eligible = p.createdBar < bi and (inclSwings or p.kind >= 3) and (na(p.lastAbsBar) or bi - p.lastAbsBar > cooldown)
-            if eligible
-                bool reached  = p.side == 1 ? h >= p.level - eqTol and h <= p.level + minPen : l <= p.level + eqTol and l >= p.level - minPen
-                bool heldBack = p.side == 1 ? c < p.level : c > p.level
-                if reached and heldBack
-                    p.lastAbsBar := bi
-                    hits.push(p)
+            bool reached  = p.side == 1 ? h >= p.level - eqTol and h <= p.level + minPen : l <= p.level + eqTol and l >= p.level - minPen
+            bool heldBack = p.side == 1 ? c < p.level : c > p.level
+            if eligible and reached and heldBack
+                p.lastAbsBar := bi
+                hits.push(p)
     hits
 
 // @function Builds a resolved potential-absorption event (volume-based estimate, no bid/ask data).
@@ -852,24 +767,16 @@ absorptionEvent(array<Pool> hits, int side, float h, float l, int bi, int t, flo
 // @param ready Engine ready (a window that started before that is partial and is not used).
 // @returns true on the first bar after a COMPLETE window ended (its hi/lo are final).
 sessionUpdate(SessionRange s, bool inNow, float h, float l, int t, bool ready) =>
-    bool ended = false
-    if inNow and not s.inSess
-        s.inSess   := true
-        s.complete := ready
-        s.hi       := h
-        s.lo       := l
-        s.hiTime   := t
-        s.loTime   := t
-    else if inNow
-        if h > s.hi
-            s.hi     := h
-            s.hiTime := t
-        if l < s.lo
-            s.lo     := l
-            s.loTime := t
-    else if s.inSess
-        s.inSess := false
-        ended    := s.complete
+    bool start = inNow and not s.inSess
+    bool upH   = inNow and s.inSess and h > s.hi
+    bool upL   = inNow and s.inSess and l < s.lo
+    bool ended = not inNow and s.inSess and s.complete
+    s.complete := start ? ready : s.complete
+    s.hi       := start or upH ? h : s.hi
+    s.hiTime   := start or upH ? t : s.hiTime
+    s.lo       := start or upL ? l : s.lo
+    s.loTime   := start or upL ? t : s.loTime
+    s.inSess   := inNow
     ended
 
 // ─── RVOL ───────────────────────────────────────────────────────────────────
@@ -1045,21 +952,8 @@ makeFlow(float sumVol, float sumDelta, float sumBase, bool baseComplete, float p
 // @returns State code.
 classifyFlow(FlowStats f, float impactPct, int extendDir, float priorImb, FlowParams p) =>
     f.impactPct := impactPct
-    int st = 1
-    if na(f.imb) or na(f.rvol)
-        st := 0
-    else if f.imb <= -p.absImb and f.sellRatio >= p.absVolMult and not na(impactPct) and impactPct <= p.absImpactPct
-        st := 3
-    else if f.imb >= p.absImb and f.buyRatio >= p.absVolMult and not na(impactPct) and impactPct <= p.absImpactPct
-        st := -3
-    else if extendDir == -1 and not na(priorImb) and priorImb < 0 and f.imb >= priorImb + p.exhShift
-        st := 4
-    else if extendDir == 1 and not na(priorImb) and priorImb > 0 and f.imb <= priorImb - p.exhShift
-        st := -4
-    else if f.imb >= p.domImb and f.rvol >= p.domRvol
-        st := 2
-    else if f.imb <= -p.domImb and f.rvol >= p.domRvol
-        st := -2
+    bool lowImp = not na(impactPct) and impactPct <= p.absImpactPct
+    int st = na(f.imb) or na(f.rvol) ? 0 : f.imb <= -p.absImb and f.sellRatio >= p.absVolMult and lowImp ? 3 : f.imb >= p.absImb and f.buyRatio >= p.absVolMult and lowImp ? -3 : extendDir == -1 and not na(priorImb) and priorImb < 0 and f.imb >= priorImb + p.exhShift ? 4 : extendDir == 1 and not na(priorImb) and priorImb > 0 and f.imb <= priorImb - p.exhShift ? -4 : f.imb >= p.domImb and f.rvol >= p.domRvol ? 2 : f.imb <= -p.domImb and f.rvol >= p.domRvol ? -2 : 1
     f.state := st
     st
 
@@ -1067,15 +961,7 @@ classifyFlow(FlowStats f, float impactPct, int extendDir, float priorImb, FlowPa
 // @param st State code.
 // @returns Text.
 flowStateText(int st) =>
-    string s = switch st
-        1  => "Balanced"
-        2  => "Buyers dominant"
-        -2 => "Sellers dominant"
-        3  => "Potential bullish absorption"
-        -3 => "Potential bearish absorption"
-        4  => "Potential bullish exhaustion"
-        -4 => "Potential bearish exhaustion"
-        => "Insufficient data"
+    string s = st == 1 ? "Balanced" : st == 2 ? "Buyers dominant" : st == -2 ? "Sellers dominant" : st == 3 ? "Potential bullish absorption" : st == -3 ? "Potential bearish absorption" : st == 4 ? "Potential bullish exhaustion" : st == -4 ? "Potential bearish exhaustion" : "Insufficient data"
     s
 
 // @function One-line flow summary.
@@ -1084,173 +970,6 @@ flowStateText(int st) =>
 flowSummary(FlowStats f) =>
     string s = na(f) ? "n/a" : flowStateText(f.state) + " (est.) · I " + (na(f.imb) ? "n/a" : (f.imb >= 0 ? "+" : "") + str.tostring(f.imb, "0.00")) + " · RVOL " + fmtPt(f.rvol)
     s
-
-// ═══════════════════════════════════════════════════════════════════════════
-//  PHASE 5: 1M EXECUTION  ·  PHASE 6: RISK & SCORE
-//  Setup stage: 1 waiting for MSS · 2 FVG armed (waiting for retest)
-//               3 signal · -1 rejected / expired (reason says why)
-//  Entry method: 1 E1 FVG edge · 2 E2 FVG 50% · 3 E3 next-bar market (default)
-//  Stop anchor : 1 sweep extreme · 2 FVG far edge
-// ═══════════════════════════════════════════════════════════════════════════
-
-// @type Execution and risk thresholds.
-// @field dispBodyAtr Displacement body >= x*ATR (1.2).
-// @field dispBodyPct Displacement body >= share of range (0.60).
-// @field mssWindow MSS must come within N bars of the sweep extreme (20).
-// @field fvgMinTicks FVG min size in ticks (2).
-// @field fvgMinAtr FVG min size in ATR (0.25).
-// @field fvgExpiry FVG expires N bars after it forms (60).
-// @field fvgGrace Bars after the MSS allowed for the FVG to complete (2).
-// @field entryMethod 1 E1, 2 E2, 3 E3.
-// @field retestImbMin Retest imbalance floor for longs (-0.10; mirrored for shorts).
-// @field stopAnchor 1 sweep extreme, 2 FVG far edge.
-// @field stopTicks Stop buffer ticks (2).
-// @field stopAtr Stop buffer ATR (0.10).
-// @field maxRAtr Skip if risk > x*ATR (3.0).
-// @field minRAtr Skip if risk < x*ATR (0.5).
-// @field tp2MinR TP2 = nearest pool at least x R away (2.0).
-// @field pointValue $ per point per contract (MNQ = 2).
-// @field riskUsd $ risk per trade for sizing.
-// @field maxQty Contract cap.
-// @field minScore Min score to signal.
-// @field requireFlow Require the order-flow entry check (false = ablation test).
-type ExecParams
-    float dispBodyAtr
-    float dispBodyPct
-    int   mssWindow
-    int   fvgMinTicks
-    float fvgMinAtr
-    int   fvgExpiry
-    int   fvgGrace
-    int   entryMethod
-    float retestImbMin
-    int   stopAnchor
-    int   stopTicks
-    float stopAtr
-    float maxRAtr
-    float minRAtr
-    float tp2MinR
-    float pointValue
-    float riskUsd
-    int   maxQty
-    int   minScore
-    bool  requireFlow = true
-
-// @type The values of one confirmed 1m bar that the execution engine needs.
-// @field bi Bar index.
-// @field t Bar time.
-// @field o Open.
-// @field h High.
-// @field l Low.
-// @field c Close.
-// @field atr 1m ATR.
-// @field swingHi Last confirmed 1M swing high (L=2).
-// @field swingLo Last confirmed 1M swing low (L=2).
-// @field dispUp Bullish displacement candle.
-// @field dispDn Bearish displacement candle.
-// @field bodyAtr Body / ATR.
-// @field fvgUp Bullish FVG completed on this bar.
-// @field fvgUpTop Its top (low of this bar).
-// @field fvgUpBot Its bottom (high two bars back).
-// @field fvgUpMidDisp Its middle bar was a bullish displacement candle.
-// @field fvgDn Bearish FVG completed on this bar.
-// @field fvgDnTop Its top (low two bars back).
-// @field fvgDnBot Its bottom (high of this bar).
-// @field fvgDnMidDisp Its middle bar was a bearish displacement candle.
-type BarIn
-    int   bi
-    int   t
-    float o
-    float h
-    float l
-    float c
-    float atr
-    float swingHi
-    float swingLo
-    bool  dispUp
-    bool  dispDn
-    float bodyAtr
-    bool  fvgUp
-    float fvgUpTop
-    float fvgUpBot
-    bool  fvgUpMidDisp
-    bool  fvgDn
-    float fvgDnTop
-    float fvgDnBot
-    bool  fvgDnMidDisp
-
-// @type One trade setup, from sweep to signal or rejection.
-// @field id Setup ID, e.g. LONG-261215-0947-PDL (one per sweep and FVG).
-// @field dir +1 long, -1 short.
-// @field stage Stage code.
-// @field sw The sweep event.
-// @field sweepBar Bar of the sweep extreme.
-// @field dispSeen A displacement candle in the setup direction occurred.
-// @field dispBody Strongest displacement body in ATR.
-// @field mssBar MSS bar.
-// @field mssLevel Swing level broken by the MSS.
-// @field fvgTop FVG top.
-// @field fvgBot FVG bottom.
-// @field fvgAtr FVG size in ATR.
-// @field fvgBar Bar the FVG completed.
-// @field fvgDisp FVG middle bar was a displacement candle.
-// @field touchBar First bar that traded into the entry level.
-// @field fApproach Flow of the 10 bars before the sweep.
-// @field fSweep Flow of the sweep window.
-// @field fRetest Flow of the retest window.
-// @field entry Entry price (E3: signal close, the next bar opens near it).
-// @field stop Stop price.
-// @field riskPts Risk in points.
-// @field tp1 TP1 (1R).
-// @field tp2 TP2 (nearest pool >= 2R, else 2R).
-// @field tp2Name TP2 source.
-// @field tp3 TP3 (next HTF/session pool beyond TP2).
-// @field tp3Name TP3 source.
-// @field qty Contracts from the $ risk.
-// @field score Score out of 100 (priors, uncalibrated, not a probability).
-// @field scoreTxt Score breakdown.
-// @field trendTag HTF trend tag at signal (+1/0/-1). Information only.
-// @field lastCheck Last failed order-flow check (while waiting).
-// @field reason Why it signalled (checklist) or why it was rejected.
-// @field doneBar Bar the setup signalled or was rejected.
-// @field doneTime Time of doneBar.
-// @field zone FVG box drawn by the indicator.
-type Setup
-    string     id
-    int        dir
-    int        stage    = 1
-    SweepEvent sw
-    int        sweepBar
-    bool       dispSeen = false
-    float      dispBody
-    int        mssBar
-    float      mssLevel
-    float      fvgTop
-    float      fvgBot
-    float      fvgAtr
-    int        fvgBar
-    bool       fvgDisp  = false
-    int        touchBar
-    FlowStats  fApproach
-    FlowStats  fSweep
-    FlowStats  fRetest
-    float      entry
-    float      stop
-    float      riskPts
-    float      tp1
-    float      tp2
-    string     tp2Name  = ""
-    float      tp3
-    string     tp3Name  = ""
-    int        qty      = 0
-    int        score    = 0
-    string     scoreTxt = ""
-    int        trendTag = 0
-    string     lastCheck = ""
-    string     reason   = ""
-    int        doneBar
-    int        doneTime
-    box        zone
 
 // @function Displacement candle: body >= bodyAtr*ATR, body >= bodyPct of range, in direction dir.
 // @param o Open.
@@ -1268,248 +987,12 @@ isDisplacement(float o, float h, float l, float c, float atr, float bodyAtr, flo
     bool  ok   = (dir == 1 ? c > o : c < o) and rng > 0 and body >= bodyAtr * atr and body / rng >= bodyPct
     ok
 
-// @function New setup from a resolved sweep.
-// @param e Sweep event (valid or unconfirmed).
-// @param fa Approach-window flow.
-// @param fs Sweep-window flow.
-// @returns Setup at stage 1.
-newSetup(SweepEvent e, FlowStats fa, FlowStats fs) =>
-    Setup.new(id = (e.dir == 1 ? "LONG" : "SHORT") + str.substring(e.id, 4), dir = e.dir, stage = 1, sw = e, sweepBar = e.extremeBar, fApproach = fa, fSweep = fs)
-
-rejectSetup(Setup s, string why, int bi, int t) =>
-    s.stage    := -1
-    s.reason   := why
-    s.doneBar  := bi
-    s.doneTime := t
-    -1
-
-// @function Advances a setup by one confirmed bar.
-// Stage 1: displacement and FVG are tracked from the sweep extreme on; MSS = close beyond the last 1M swing (L=2) with a displacement candle seen, within mssWindow bars; then an FVG (>= max(ticks, x*ATR), formed after the sweep) must exist by MSS + fvgGrace bars. The setup dies if the sweep extreme is taken out first.
-// Stage 2: rejected on a close beyond the FVG's far edge (mitigated) or after fvgExpiry bars; otherwise reports a touch of the entry level.
-// @param s Setup.
-// @param b Bar values.
-// @param p ExecParams.
-// @param allowEntry false while replaying bars that closed before the setup existed.
-// @returns 0 nothing, 1 FVG armed, 2 entry level touched (caller runs tryEntry), -1 rejected.
-stepSetup(Setup s, BarIn b, ExecParams p, bool allowEntry) =>
-    int ev = 0
-    int d  = s.dir
-    if s.stage == 1
-        bool extremeLost = b.bi > s.sweepBar and (d == 1 ? b.l < s.sw.extreme : b.h > s.sw.extreme)
-        if extremeLost
-            ev := rejectSetup(s, "Sweep extreme " + fmtPt(s.sw.extreme) + " taken out before an MSS", b.bi, b.t)
-        else
-            if b.bi >= s.sweepBar and (d == 1 ? b.dispUp : b.dispDn)
-                s.dispSeen := true
-                s.dispBody := na(s.dispBody) ? b.bodyAtr : math.max(s.dispBody, b.bodyAtr)
-            bool fNow = d == 1 ? b.fvgUp : b.fvgDn
-            if fNow and b.bi - 2 >= s.sweepBar
-                float top     = d == 1 ? b.fvgUpTop : b.fvgDnTop
-                float bot     = d == 1 ? b.fvgUpBot : b.fvgDnBot
-                bool  mid     = d == 1 ? b.fvgUpMidDisp : b.fvgDnMidDisp
-                float minSize = math.max(p.fvgMinTicks * syminfo.mintick, p.fvgMinAtr * b.atr)
-                if top - bot >= minSize and (na(s.fvgBar) or mid or not s.fvgDisp)
-                    s.fvgTop  := top
-                    s.fvgBot  := bot
-                    s.fvgAtr  := (top - bot) / b.atr
-                    s.fvgBar  := b.bi
-                    s.fvgDisp := mid
-            if na(s.mssBar)
-                float lvl = d == 1 ? b.swingHi : b.swingLo
-                bool  brk = not na(lvl) and (d == 1 ? b.c > lvl : b.c < lvl)
-                if brk and s.dispSeen and b.bi > s.sweepBar
-                    s.mssBar   := b.bi
-                    s.mssLevel := lvl
-                else if b.bi - s.sweepBar >= p.mssWindow
-                    ev := rejectSetup(s, "No MSS with a displacement candle within " + str.tostring(p.mssWindow) + " bars of the sweep" + (s.dispSeen ? "" : " (no displacement: body ≥ " + str.tostring(p.dispBodyAtr) + "×ATR and ≥ " + str.tostring(p.dispBodyPct * 100, "0") + "% of range)"), b.bi, b.t)
-            if s.stage == 1 and not na(s.mssBar)
-                if not na(s.fvgBar)
-                    s.stage := 2
-                    ev      := 1
-                else if b.bi - s.mssBar >= p.fvgGrace
-                    ev := rejectSetup(s, "MSS at " + fmtPt(s.mssLevel) + " but no FVG ≥ max(" + str.tostring(p.fvgMinTicks) + " ticks, " + str.tostring(p.fvgMinAtr) + "×ATR) in the move", b.bi, b.t)
-    else if s.stage == 2 and b.bi > s.fvgBar
-        bool mitigated = d == 1 ? b.c < s.fvgBot : b.c > s.fvgTop
-        if mitigated
-            ev := rejectSetup(s, "FVG " + fmtPt(s.fvgBot) + "–" + fmtPt(s.fvgTop) + " mitigated: close beyond it before an entry", b.bi, b.t)
-        else if b.bi - s.fvgBar > p.fvgExpiry
-            ev := rejectSetup(s, "FVG expired: no valid entry within " + str.tostring(p.fvgExpiry) + " bars", b.bi, b.t)
-        else
-            float edge  = d == 1 ? s.fvgTop : s.fvgBot
-            float lvl   = p.entryMethod == 2 ? (s.fvgTop + s.fvgBot) / 2 : edge
-            bool  touch = d == 1 ? b.l <= lvl : b.h >= lvl
-            if touch and na(s.touchBar)
-                s.touchBar := b.bi
-            if touch and allowEntry
-                ev := 2
-    ev
-
-// @function Entry price for the method.
-// @param s Setup (stage 2).
-// @param c Signal bar close (E3).
-// @param method 1 E1, 2 E2, 3 E3.
-// @returns Price.
-entryPrice(Setup s, float c, int method) =>
-    float px = method == 3 ? c : method == 2 ? (s.fvgTop + s.fvgBot) / 2 : s.dir == 1 ? s.fvgTop : s.fvgBot
-    px
-
-// @function TP2 = nearest pool at least minR*R beyond entry (else minR*R). TP3 = nearest session/HTF pool (kind >= 5) beyond TP2.
-// @param pools Pools on the target side (high pools for longs).
-// @param dir +1 / -1.
-// @param entry Entry.
-// @param r Risk in points.
-// @param minR 2.0.
-// @returns [tp2, tp2Name, tp3, tp3Name]
-findTargets(array<Pool> pools, int dir, float entry, float r, float minR) =>
-    float  need = entry + dir * minR * r
-    float  tp2  = na
-    string n2   = ""
-    for p in pools
-        bool beyond = dir == 1 ? p.level >= need : p.level <= need
-        if beyond and (na(tp2) or math.abs(p.level - entry) < math.abs(tp2 - entry))
-            tp2 := p.level
-            n2  := poolName(p.kind, p.side, p.count)
-    if na(tp2)
-        tp2 := need
-        n2  := str.tostring(minR) + "R"
-    float  tp3 = na
-    string n3  = ""
-    for p in pools
-        bool beyond = dir == 1 ? p.level > tp2 : p.level < tp2
-        if p.kind >= 5 and beyond and (na(tp3) or math.abs(p.level - entry) < math.abs(tp3 - entry))
-            tp3 := p.level
-            n3  := poolName(p.kind, p.side, p.count)
-    [tp2, n2, tp3, n3]
-
 addPts(string tx, string name, int pts) =>
     tx + "\n" + (pts >= 0 ? "+" : "") + str.tostring(pts) + "  " + name
 
-// @function Setup score out of 100. PRIORS, not calibrated, NOT a win probability. HTF alignment adds points only for with-trend setups.
-// @param s Setup with risk and targets filled.
-// @param alignCode Alignment code.
-// @param pd Premium/discount p (na allowed).
-// @param eqBand Equilibrium band.
-// @returns [score, breakdown]
-scoreSetup(Setup s, int alignCode, float pd, float eqBand) =>
-    int        d  = s.dir
-    SweepEvent e  = s.sw
-    int        sc = 0
-    string     tx = "Score (priors, uncalibrated, not a probability)"
-    int a = e.cls == 1 ? 15 : 5
-    sc += a
-    tx := addPts(tx, e.cls == 1 ? "valid sweep" : "unconfirmed sweep", a)
-    int k  = e.kind
-    int pk = k >= 8 ? 10 : k >= 5 ? 8 : k == 3 ? 7 : k == 4 ? 6 : k == 2 ? 4 : 2
-    sc += pk
-    tx := addPts(tx, "pool " + poolName(e.kind, e.side, 1), pk)
-    if e.nPools >= 2
-        sc += 5
-        tx := addPts(tx, "pool confluence x" + str.tostring(e.nPools), 5)
-    if not na(e.rvolMax) and e.rvolMax >= 1.5
-        sc += 5
-        tx := addPts(tx, "sweep RVOL " + fmtPt(e.rvolMax), 5)
-    int dp = not na(s.dispBody) and s.dispBody >= 1.5 ? 10 : 6
-    sc += dp
-    tx := addPts(tx, "displacement " + fmtPt(s.dispBody) + "×ATR", dp)
-    if s.fvgDisp
-        sc += 5
-        tx := addPts(tx, "FVG from a displacement candle", 5)
-    int fp = not na(s.fvgAtr) and s.fvgAtr >= 0.5 ? 5 : 2
-    sc += fp
-    tx := addPts(tx, "FVG " + fmtPt(s.fvgAtr) + "×ATR", fp)
-    int stS = na(s.fSweep) ? 0 : s.fSweep.state * d
-    int stA = na(s.fApproach) ? 0 : s.fApproach.state * d
-    int best = math.max(stS, stA)
-    int ofp = best >= 3 ? 10 : best == 2 ? 5 : stS == -2 ? -5 : 0
-    if ofp != 0
-        sc += ofp
-        tx := addPts(tx, "sweep/approach flow (est.)", ofp)
-    sc += 5
-    tx := addPts(tx, "retest flow check passed (est.)", 5)
-    if not na(s.fRetest) and not na(s.fRetest.imb) and s.fRetest.imb * d >= 0.10
-        sc += 5
-        tx := addPts(tx, "retest imbalance " + fmtPt(s.fRetest.imb) + " (est.)", 5)
-    int ht = s.trendTag == 1 ? (alignCode == 3 ? 15 : alignCode == 2 ? 10 : 0) : 0
-    if ht > 0
-        sc += ht
-        tx := addPts(tx, "with-trend, " + (alignCode == 3 ? "full" : "partial") + " HTF alignment", ht)
-    bool pdOk = not na(pd) and (d == 1 ? pd < 0.5 - eqBand : pd > 0.5 + eqBand)
-    if pdOk
-        sc += 5
-        tx := addPts(tx, d == 1 ? "entry in 30M discount" : "entry in 30M premium", 5)
-    if not na(s.tp2) and s.riskPts > 0 and math.abs(s.tp2 - s.entry) / s.riskPts >= 3
-        sc += 5
-        tx := addPts(tx, "TP2 ≥ 3R", 5)
-    sc := math.max(0, math.min(100, sc))
-    [sc, tx]
-
-// @function Runs the entry check on a touch and, if it passes, fills risk, targets, size and score.
-// Check (estimated flow): retest I >= retestImbMin for longs (<= -retestImbMin for shorts) and signal-bar delta > 0 (< 0 for shorts).
-// Risk: stop beyond the anchor by max(ticks, x*ATR); skip if R > maxRAtr*ATR or R < minRAtr*ATR.
-// @param s Setup at stage 2.
-// @param fr Retest-window flow.
-// @param sigDelta Estimated delta of the signal bar.
-// @param entryPx Entry price.
-// @param atr 1m ATR.
-// @param targets Pools on the target side.
-// @param biasLbl HTF bias label.
-// @param alignCode HTF alignment code.
-// @param pd Premium/discount p.
-// @param eqBand Equilibrium band.
-// @param p ExecParams.
-// @param bi Bar index.
-// @param t Bar time.
-// @returns 1 signal, 0 keep waiting (E3 check failed), -1 rejected.
-tryEntry(Setup s, FlowStats fr, float sigDelta, float entryPx, float atr, array<Pool> targets, int biasLbl, int alignCode, float pd, float eqBand, ExecParams p, int bi, int t) =>
-    int  res   = 0
-    int  d     = s.dir
-    bool imbOk = not na(fr.imb) and (d == 1 ? fr.imb >= p.retestImbMin : fr.imb <= -p.retestImbMin)
-    bool dOk   = not na(sigDelta) and (d == 1 ? sigDelta > 0 : sigDelta < 0)
-    s.fRetest  := fr
-    string flowTxt = "retest I " + fmtPt(fr.imb) + " (need " + (d == 1 ? "≥ " + fmtPt(p.retestImbMin) : "≤ " + fmtPt(-p.retestImbMin)) + ") " + (imbOk ? "✓" : "✗") + " · signal-bar delta " + str.tostring(sigDelta, "0") + " (need " + (d == 1 ? "> 0" : "< 0") + ") " + (dOk ? "✓" : "✗")
-    if p.requireFlow and not (imbOk and dOk)
-        if p.entryMethod == 3
-            s.lastCheck := "Order-flow check failed (est.): " + flowTxt
-        else
-            res := rejectSetup(s, "Limit touched but order-flow check failed (est.): " + flowTxt, bi, t)
-    else
-        float buf    = math.max(p.stopTicks * syminfo.mintick, p.stopAtr * atr)
-        float anchor = p.stopAnchor == 1 ? s.sw.extreme : d == 1 ? s.fvgBot : s.fvgTop
-        float stop   = d == 1 ? anchor - buf : anchor + buf
-        float r      = d == 1 ? entryPx - stop : stop - entryPx
-        if r <= 0 or r > p.maxRAtr * atr or r < p.minRAtr * atr
-            res := rejectSetup(s, "Risk " + fmtPt(r) + " pt = " + fmtPt(r / atr) + "×ATR is outside " + fmtPt(p.minRAtr) + "–" + fmtPt(p.maxRAtr) + "×ATR: skipped", bi, t)
-        else
-            s.entry    := entryPx
-            s.stop     := stop
-            s.riskPts  := r
-            s.tp1      := entryPx + d * r
-            [tp2, n2, tp3, n3] = findTargets(targets, d, entryPx, r, p.tp2MinR)
-            s.tp2      := tp2
-            s.tp2Name  := n2
-            s.tp3      := tp3
-            s.tp3Name  := n3
-            s.qty      := math.min(p.maxQty, int(math.floor(p.riskUsd / (r * p.pointValue))))
-            s.trendTag := trendTag(d, biasLbl)
-            [sc, stx]   = scoreSetup(s, alignCode, pd, eqBand)
-            s.score    := sc
-            s.scoreTxt := stx
-            if sc < p.minScore
-                res := rejectSetup(s, "Score " + str.tostring(sc) + " < minimum " + str.tostring(p.minScore) + "\n" + stx, bi, t)
-            else
-                s.stage    := 3
-                s.doneBar  := bi
-                s.doneTime := t
-                s.reason   := "✓ " + sweepClassText(s.sw.cls) + ": " + s.sw.pools + " @ " + fmtPt(s.sw.level) + " (extreme " + fmtPt(s.sw.extreme) + ")\n✓ MSS: close beyond " + fmtPt(s.mssLevel) + ", " + str.tostring(s.mssBar - s.sweepBar) + " bars after the sweep\n✓ displacement " + fmtPt(s.dispBody) + "×ATR\n✓ FVG " + fmtPt(s.fvgBot) + "–" + fmtPt(s.fvgTop) + " (" + fmtPt(s.fvgAtr) + "×ATR)\n✓ " + flowTxt + "\n✓ risk " + fmtPt(r) + " pt = " + fmtPt(r / atr) + "×ATR\nSweep flow: " + flowSummary(s.fSweep) + "\nTrend tag: " + trendTagText(s.trendTag) + " (info only)"
-                res := 1
-    res
-
-// @function Stage text.
-// @param st Stage code.
-// @returns Text.
-stageText(int st) =>
-    string s = st == 1 ? "waiting for MSS" : st == 2 ? "FVG armed" : st == 3 ? "signal" : st == -1 ? "rejected" : "n/a"
-    s
+// Adds a breakdown line only when the points are not zero (no if-block: keeps the script under TradingView's scope limit).
+addIf(string tx, string name, int pts) =>
+    pts != 0 ? addPts(tx, name, pts) : tx
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  V2 ENTRY ENGINE: THREE MODELS
@@ -1846,97 +1329,74 @@ revStep(Rev r, V2Bar b, V2Params p, bool allowEntry) =>
         SweepEvent e  = r.sw
         float      sA = r.sAtr
         bool lost = b.bi > e.extremeBar and (d == 1 ? b.l < e.extreme : b.h > e.extreme)
-        if lost
-            ev := revKill(r, "Sweep extreme " + fmtPt(e.extreme) + " taken out", b.bi)
-        else
-            // Evidence, tracked from the sweep extreme on
-            if b.bi >= e.extremeBar and (d == 1 ? b.dispUp : b.dispDn)
-                r.dispSeen := true
-                r.dispBody := na(r.dispBody) ? b.bodyAtr : math.max(r.dispBody, b.bodyAtr)
-            bool fNow = d == 1 ? b.fvgUp : b.fvgDn
-            if fNow and b.bi - 2 >= e.extremeBar
-                float top = d == 1 ? b.fvgUpTop : b.fvgDnTop
-                float bot = d == 1 ? b.fvgUpBot : b.fvgDnBot
-                bool  mid = d == 1 ? b.fvgUpMidDisp : b.fvgDnMidDisp
-                if top - bot >= math.max(p.fvgMinTicks * syminfo.mintick, p.fvgMinAtr * b.atr) and (na(r.fvgBar) or mid or not r.fvgDisp)
-                    r.fvgTop  := top
-                    r.fvgBot  := bot
-                    r.fvgBar  := b.bi
-                    r.fvgDisp := mid
-            if na(r.ifvgTop)
-                float oTop = d == 1 ? b.bearFvgTop : b.bullFvgTop
-                float oBot = d == 1 ? b.bearFvgBot : b.bullFvgBot
-                if not na(oTop) and not na(oBot) and (d == 1 ? b.c > oTop : b.c < oBot)
-                    r.ifvgTop := oTop
-                    r.ifvgBot := oBot
+        ev := lost ? revKill(r, "Sweep extreme " + fmtPt(e.extreme) + " taken out", b.bi) : 0
+        if not lost
+            // Evidence, tracked from the sweep extreme on (written without if-blocks: TradingView allows at most 550 code scopes per script)
+            bool dNow = b.bi >= e.extremeBar and (d == 1 ? b.dispUp : b.dispDn)
+            r.dispBody := dNow ? (na(r.dispBody) ? b.bodyAtr : math.max(r.dispBody, b.bodyAtr)) : r.dispBody
+            r.dispSeen := r.dispSeen or dNow
+            float top   = d == 1 ? b.fvgUpTop : b.fvgDnTop
+            float bot   = d == 1 ? b.fvgUpBot : b.fvgDnBot
+            bool  mid   = d == 1 ? b.fvgUpMidDisp : b.fvgDnMidDisp
+            bool  fTake = (d == 1 ? b.fvgUp : b.fvgDn) and b.bi - 2 >= e.extremeBar and top - bot >= math.max(p.fvgMinTicks * syminfo.mintick, p.fvgMinAtr * b.atr) and (na(r.fvgBar) or mid or not r.fvgDisp)
+            r.fvgTop  := fTake ? top : r.fvgTop
+            r.fvgBot  := fTake ? bot : r.fvgBot
+            r.fvgBar  := fTake ? b.bi : r.fvgBar
+            r.fvgDisp := fTake ? mid : r.fvgDisp
+            float oTop  = d == 1 ? b.bearFvgTop : b.bullFvgTop
+            float oBot  = d == 1 ? b.bearFvgBot : b.bullFvgBot
+            bool  iTake = na(r.ifvgTop) and not na(oTop) and not na(oBot) and (d == 1 ? b.c > oTop : b.c < oBot)
+            r.ifvgTop := iTake ? oTop : r.ifvgTop
+            r.ifvgBot := iTake ? oBot : r.ifvgBot
             float sl2 = d == 1 ? b.swLo : b.swHi
             int   sb2 = d == 1 ? b.swLoBar : b.swHiBar
-            if not na(sl2) and not na(sb2) and sb2 > e.extremeBar and (d == 1 ? sl2 > e.extreme : sl2 < e.extreme)
-                r.altStop := sl2
+            r.altStop := not na(sl2) and not na(sb2) and sb2 > e.extremeBar and (d == 1 ? sl2 > e.extreme : sl2 < e.extreme) ? sl2 : r.altStop
             // MSS: close beyond the nearest swing against the move (the swing before the sweep, or a closer one formed after the extreme)
             if r.state == 1
-                float lv = d == 1 ? b.swHi : b.swLo
-                int   lb = d == 1 ? b.swHiBar : b.swLoBar
-                if not na(lv) and not na(lb)
-                    if na(r.mssLevel)
-                        r.mssLevel  := lv
-                        r.mssLvlBar := lb
-                    else if lb != r.mssLvlBar and lb > e.extremeBar and (d == 1 ? lv < r.mssLevel : lv > r.mssLevel)
-                        r.mssLevel  := lv
-                        r.mssLvlBar := lb
+                float lv   = d == 1 ? b.swHi : b.swLo
+                int   lb   = d == 1 ? b.swHiBar : b.swLoBar
+                bool  setL = not na(lv) and not na(lb) and (na(r.mssLevel) or (lb != r.mssLvlBar and lb > e.extremeBar and (d == 1 ? lv < r.mssLevel : lv > r.mssLevel)))
+                r.mssLevel  := setL ? lv : r.mssLevel
+                r.mssLvlBar := setL ? lb : r.mssLvlBar
                 bool brk = not na(r.mssLevel) and b.bi > e.extremeBar and (d == 1 ? b.c > r.mssLevel : b.c < r.mssLevel)
                 if brk
-                    r.mssBar := b.bi
-                    r.state  := 2
-                    r.mssMom := (d == 1 ? b.c > b.o : b.c < b.o) and math.abs(b.c - b.o) >= p.momBody * sA
-                    if not na(r.fvgBar)
-                        r.zoneTop  := r.fvgTop
-                        r.zoneBot  := r.fvgBot
-                        r.zoneName := "FVG"
-                    else if not na(r.ifvgTop)
-                        r.zoneTop  := r.ifvgTop
-                        r.zoneBot  := r.ifvgBot
-                        r.zoneName := "IFVG"
-                    else
-                        r.zoneTop  := d == 1 ? r.mssLevel + 0.10 * sA : r.mssLevel + 0.25 * sA
-                        r.zoneBot  := d == 1 ? r.mssLevel - 0.25 * sA : r.mssLevel - 0.10 * sA
-                        r.zoneName := "MSS level"
+                    bool hasF = not na(r.fvgBar)
+                    bool hasI = not na(r.ifvgTop)
+                    r.mssBar   := b.bi
+                    r.state    := 2
+                    r.mssMom   := (d == 1 ? b.c > b.o : b.c < b.o) and math.abs(b.c - b.o) >= p.momBody * sA
+                    r.zoneTop  := hasF ? r.fvgTop : hasI ? r.ifvgTop : d == 1 ? r.mssLevel + 0.10 * sA : r.mssLevel + 0.25 * sA
+                    r.zoneBot  := hasF ? r.fvgBot : hasI ? r.ifvgBot : d == 1 ? r.mssLevel - 0.25 * sA : r.mssLevel - 0.10 * sA
+                    r.zoneName := hasF ? "FVG" : hasI ? "IFVG" : "MSS level"
                 else if b.bi - e.extremeBar >= p.mssWindow
                     ev := revKill(r, "No MSS within " + str.tostring(p.mssWindow) + " bars of the sweep (needed a close " + (d == 1 ? "above " : "below ") + fmtPt(r.mssLevel) + ")", b.bi)
             // EARLY: reclaim held + an early reversal bar, within earlyWindow bars of the reclaim
-            if ev == 0 and not r.earlyDone and b.bi >= r.armBar
-                if b.bi - r.armBar > p.earlyWindow
-                    r.earlyDone := true
-                else if allowEntry
-                    float rng   = b.h - b.l
-                    float body  = math.abs(b.c - b.o)
-                    bool  held  = d == 1 ? b.c > e.level : b.c < e.level
-                    bool  micro = (d == 1 ? b.c > b.ph and b.c > b.o : b.c < b.pl and b.c < b.o) and body >= p.earlyBody * sA
-                    float wick  = d == 1 ? math.min(b.o, b.c) - b.l : b.h - math.max(b.o, b.c)
-                    bool  rej   = rng > 0 and wick / rng >= p.earlyWick and (d == 1 ? b.c >= b.l + rng * 2.0 / 3.0 : b.c <= b.h - rng * 2.0 / 3.0)
-                    bool  disp  = d == 1 ? b.dispUp : b.dispDn
-                    if held and (micro or rej or disp)
-                        ev := 1
+            bool eWin = ev == 0 and not r.earlyDone and b.bi >= r.armBar
+            bool eExp = eWin and b.bi - r.armBar > p.earlyWindow
+            r.earlyDone := r.earlyDone or eExp
+            if eWin and not eExp and allowEntry
+                float rng   = b.h - b.l
+                float body  = math.abs(b.c - b.o)
+                bool  held  = d == 1 ? b.c > e.level : b.c < e.level
+                bool  micro = (d == 1 ? b.c > b.ph and b.c > b.o : b.c < b.pl and b.c < b.o) and body >= p.earlyBody * sA
+                float wick  = d == 1 ? math.min(b.o, b.c) - b.l : b.h - math.max(b.o, b.c)
+                bool  rej   = rng > 0 and wick / rng >= p.earlyWick and (d == 1 ? b.c >= b.l + rng * 2.0 / 3.0 : b.c <= b.h - rng * 2.0 / 3.0)
+                bool  disp  = d == 1 ? b.dispUp : b.dispDn
+                ev := held and (micro or rej or disp) ? 1 : ev
             // CONFIRMED: momentum close on the MSS bar, or retest of the zone + favourable close
             if ev != -1 and r.state == 2
                 if b.bi == r.mssBar
-                    if r.mssMom and allowEntry
-                        ev := 2
+                    ev := r.mssMom and allowEntry ? 2 : ev
                 else
                     bool lostZ = d == 1 ? b.c < r.zoneBot : b.c > r.zoneTop
-                    if lostZ
-                        ev := revKill(r, r.zoneName + " " + fmtPt(r.zoneBot) + "–" + fmtPt(r.zoneTop) + " lost: close beyond it before an entry", b.bi)
-                    else if b.bi - r.mssBar > p.retestExpiry
-                        ev := revKill(r, "No retest of the " + r.zoneName + " within " + str.tostring(p.retestExpiry) + " bars of the MSS", b.bi)
-                    else
-                        bool touch = d == 1 ? b.l <= r.zoneTop : b.h >= r.zoneBot
-                        if touch
-                            if na(r.touchBar)
-                                r.touchBar := b.bi
-                            float rng2 = b.h - b.l
-                            bool  good = d == 1 ? (b.c > b.o or b.c >= b.l + 0.5 * rng2) : (b.c < b.o or b.c <= b.h - 0.5 * rng2)
-                            if good and allowEntry
-                                ev := 2
+                    bool expZ  = b.bi - r.mssBar > p.retestExpiry
+                    ev := lostZ ? revKill(r, r.zoneName + " " + fmtPt(r.zoneBot) + "–" + fmtPt(r.zoneTop) + " lost: close beyond it before an entry", b.bi) : expZ ? revKill(r, "No retest of the " + r.zoneName + " within " + str.tostring(p.retestExpiry) + " bars of the MSS", b.bi) : ev
+                    if not lostZ and not expZ
+                        bool  touch = d == 1 ? b.l <= r.zoneTop : b.h >= r.zoneBot
+                        float rng2  = b.h - b.l
+                        bool  good  = d == 1 ? (b.c > b.o or b.c >= b.l + 0.5 * rng2) : (b.c < b.o or b.c <= b.h - 0.5 * rng2)
+                        r.touchBar := touch and na(r.touchBar) ? b.bi : r.touchBar
+                        ev := touch and good and allowEntry ? 2 : ev
     ev
 
 // @function What a reversal setup still needs (dashboard text).
@@ -1973,36 +1433,25 @@ zoneAdd(string z, string n) => str.contains(z, n) ? z : z == "" ? n : z + " + " 
 // @param allowEntry false while warming up.
 // @returns 0 nothing · 1 CONTINUATION trigger (caller runs v2Entry).
 contStep(Cont c, V2Bar b, V2Params p, bool biasOk, bool touchVw, bool touchFvg, bool touchLiq, float pbDepth, float vwap, float structLvl, bool allowEntry) =>
-    int ev = 0
-    int d  = c.dir
+    int  d      = c.dir
     bool broken = not na(structLvl) and (d == 1 ? b.l < structLvl : b.h > structLvl)
-    if not biasOk or broken
-        c.touchBar := na
-        c.pbExt    := na
-        c.zones    := ""
-    else
-        bool anyT = (touchVw or touchFvg or touchLiq) and not na(pbDepth) and pbDepth >= p.pbMinAtr * b.sAtr
-        if anyT
-            if na(c.touchBar) or b.bi - c.touchBar > p.pbWindow
-                c.zones := ""
-                c.pbExt := na
-            c.touchBar := b.bi
-            if touchVw
-                c.zones := zoneAdd(c.zones, "VWAP")
-            if touchFvg
-                c.zones := zoneAdd(c.zones, "FVG")
-            if touchLiq
-                c.zones := zoneAdd(c.zones, "local sweep")
-        if not na(c.touchBar) and b.bi - c.touchBar <= p.pbWindow
-            c.pbExt := na(c.pbExt) ? (d == 1 ? b.l : b.h) : d == 1 ? math.min(c.pbExt, b.l) : math.max(c.pbExt, b.h)
-            bool trig = (d == 1 ? b.c > b.ph and b.c > b.o and b.c > vwap : b.c < b.pl and b.c < b.o and b.c < vwap) and math.abs(b.c - b.o) >= p.contBody * b.sAtr
-            bool cool = na(c.lastSigBar) or b.bi - c.lastSigBar > p.contCooldown
-            if trig and cool and allowEntry
-                ev := 1
-        else if not na(c.touchBar)
-            c.touchBar := na
-            c.pbExt    := na
-            c.zones    := ""
+    bool live   = biasOk and not broken
+    bool anyT   = live and (touchVw or touchFvg or touchLiq) and not na(pbDepth) and pbDepth >= p.pbMinAtr * b.sAtr
+    bool fresh  = anyT and (na(c.touchBar) or b.bi - c.touchBar > p.pbWindow)
+    c.zones    := fresh ? "" : c.zones
+    c.pbExt    := fresh ? na : c.pbExt
+    c.touchBar := anyT ? b.bi : c.touchBar
+    c.zones    := anyT and touchVw ? zoneAdd(c.zones, "VWAP") : c.zones
+    c.zones    := anyT and touchFvg ? zoneAdd(c.zones, "FVG") : c.zones
+    c.zones    := anyT and touchLiq ? zoneAdd(c.zones, "local sweep") : c.zones
+    // Inside the pullback window: track the pullback extreme. Otherwise the pullback is reset.
+    bool inW = live and not na(c.touchBar) and b.bi - c.touchBar <= p.pbWindow
+    c.pbExt    := inW ? (na(c.pbExt) ? (d == 1 ? b.l : b.h) : d == 1 ? math.min(c.pbExt, b.l) : math.max(c.pbExt, b.h)) : na
+    c.touchBar := inW ? c.touchBar : na
+    c.zones    := inW ? c.zones : ""
+    bool trig = (d == 1 ? b.c > b.ph and b.c > b.o and b.c > vwap : b.c < b.pl and b.c < b.o and b.c < vwap) and math.abs(b.c - b.o) >= p.contBody * b.sAtr
+    bool cool = na(c.lastSigBar) or b.bi - c.lastSigBar > p.contCooldown
+    int  ev   = inW and trig and cool and allowEntry ? 1 : 0
     ev
 
 // @function What a continuation still needs (dashboard text).
@@ -2043,78 +1492,55 @@ contWhy(Cont c, bool biasOk, string biasWhy, float lastH, float lastL, float pbD
 // @param t Bar time.
 // @returns [Sig or na, rejection text ("" when a Sig is returned)]
 v2Entry(int model, int dir, string id, float entry, float anchor, float altAnchor, string anchorName, float atr, float sAtr, array<Pool> targets, V2Params p, int bi, int t) =>
-    float  buf  = math.max(p.stopTicks * syminfo.mintick, p.stopAtr * atr)
-    float  stop = dir == 1 ? anchor - buf : anchor + buf
-    float  r    = dir == 1 ? entry - stop : stop - entry
-    string note = "beyond the " + anchorName + " " + fmtPt(anchor)
-    if (na(r) or r > p.maxRAtr * sAtr) and not na(altAnchor)
-        float s2 = dir == 1 ? altAnchor - buf : altAnchor + buf
-        float r2 = dir == 1 ? entry - s2 : s2 - entry
-        if r2 > 0 and r2 <= p.maxRAtr * sAtr
-            stop := s2
-            r    := r2
-            note := "beyond the swing formed after the sweep " + fmtPt(altAnchor) + " (the " + anchorName + " stop was too wide)"
+    float  buf    = math.max(p.stopTicks * syminfo.mintick, p.stopAtr * atr)
+    float  stop   = dir == 1 ? anchor - buf : anchor + buf
+    float  r      = dir == 1 ? entry - stop : stop - entry
+    float  s2     = na(altAnchor) ? na : dir == 1 ? altAnchor - buf : altAnchor + buf
+    float  r2     = dir == 1 ? entry - s2 : s2 - entry
+    bool   useAlt = (na(r) or r > p.maxRAtr * sAtr) and not na(r2) and r2 > 0 and r2 <= p.maxRAtr * sAtr
+    string note   = useAlt ? "beyond the swing formed after the sweep " + fmtPt(altAnchor) + " (the " + anchorName + " stop was too wide)" : "beyond the " + anchorName + " " + fmtPt(anchor)
+    stop := useAlt ? s2 : stop
+    r    := useAlt ? r2 : r
     Sig    out = na
-    string why = ""
-    if na(r) or r <= 0
-        why := "No logical stop: the entry is already beyond the " + anchorName
-    else if r > p.maxRAtr * sAtr
-        why := "Risk " + fmtPt(r) + " pt = " + fmtPt(r / sAtr) + "×ATR is above " + fmtPt(p.maxRAtr) + "×ATR: stop too wide"
-    else if r < p.minRAtr * atr
-        why := "Risk " + fmtPt(r) + " pt is below " + fmtPt(p.minRAtr) + "×ATR: stop inside the noise"
-    else
+    string why = na(r) or r <= 0 ? "No logical stop: the entry is already beyond the " + anchorName : r > p.maxRAtr * sAtr ? "Risk " + fmtPt(r) + " pt = " + fmtPt(r / sAtr) + "×ATR is above " + fmtPt(p.maxRAtr) + "×ATR: stop too wide" : r < p.minRAtr * atr ? "Risk " + fmtPt(r) + " pt is below " + fmtPt(p.minRAtr) + "×ATR: stop inside the noise" : ""
+    if why == ""
         float  opp  = na
         string oppN = ""
         for q in targets
-            if q.kind >= 1 and (dir == 1 ? q.level > entry : q.level < entry)
-                if na(opp) or math.abs(q.level - entry) < math.abs(opp - entry)
-                    opp  := q.level
-                    oppN := poolName(q.kind, q.side, q.count)
+            bool closer = q.kind >= 1 and (dir == 1 ? q.level > entry : q.level < entry) and (na(opp) or math.abs(q.level - entry) < math.abs(opp - entry))
+            oppN := closer ? poolName(q.kind, q.side, q.count) : oppN
+            opp  := closer ? q.level : opp
         float roomR = na(opp) ? na : math.abs(opp - entry) / r
-        if not na(roomR) and roomR < p.minRoomR
-            why := "No room: " + oppN + " is only " + fmtPt(roomR) + "R away (need " + fmtPt(p.minRoomR) + "R)"
-        else
-            float  tp1 = entry + dir * p.tp1R * r
-            string n1  = fmtPt(p.tp1R) + "R"
-            if not na(roomR) and roomR < p.tp2R
-                tp1 := opp
-                n1  := oppN
-            float  need2 = math.max(p.tp2R * r, math.abs(tp1 - entry) + 0.5 * r)
-            float  tp2   = na
-            string n2    = ""
+        why := not na(roomR) and roomR < p.minRoomR ? "No room: " + oppN + " is only " + fmtPt(roomR) + "R away (need " + fmtPt(p.minRoomR) + "R)" : ""
+        if why == ""
+            bool   useOpp = not na(roomR) and roomR < p.tp2R
+            float  tp1    = useOpp ? opp : entry + dir * p.tp1R * r
+            string n1     = useOpp ? oppN : fmtPt(p.tp1R) + "R"
+            float  need2  = math.max(p.tp2R * r, math.abs(tp1 - entry) + 0.5 * r)
+            float  tp2    = na
+            string n2     = ""
             for q in targets
-                float dq = dir * (q.level - entry)
-                if q.kind >= 1 and dq >= need2 and (na(tp2) or dq < dir * (tp2 - entry))
-                    tp2 := q.level
-                    n2  := poolName(q.kind, q.side, q.count)
-            if na(tp2)
-                tp2 := entry + dir * need2
-                n2  := fmtPt(need2 / r) + "R"
+                float dq   = dir * (q.level - entry)
+                bool  take = q.kind >= 1 and dq >= need2 and (na(tp2) or dq < dir * (tp2 - entry))
+                n2  := take ? poolName(q.kind, q.side, q.count) : n2
+                tp2 := take ? q.level : tp2
+            n2  := na(tp2) ? fmtPt(need2 / r) + "R" : n2
+            tp2 := na(tp2) ? entry + dir * need2 : tp2
             out := Sig.new(id = id, model = model, dir = dir, entry = entry, stop = stop, riskPts = r, tp1 = tp1, tp2 = tp2, tp1Name = n1, tp2Name = n2, rr1 = math.abs(tp1 - entry) / r, rr2 = math.abs(tp2 - entry) / r, qty = math.min(p.maxQty, int(math.floor(p.riskUsd / (r * p.pointValue)))), stopNote = note, bar = bi, t = t)
     [out, why]
 
 // Context points shared by every v2/v3 model: HTF bias, estimated CVD, room to TP2, news + macro.
 ctxTail(int sc0, string tx0, Sig s, V2Ctx x) =>
-    int    d  = s.dir
-    int    sc = sc0
-    string tx = tx0
     int ht = x.trendTag == 1 ? (x.alignCode == 3 ? 10 : 6) : x.trendTag == -1 ? -4 : 0
-    if ht != 0
-        sc += ht
-        tx := addPts(tx, ht > 0 ? "with the HTF bias" : "against the HTF bias", ht)
-    if x.cvdAgree
-        sc += 5
-        tx := addPts(tx, "est. CVD agrees (last 5 bars)", 5)
-    if s.rr2 >= 3
-        sc += 5
-        tx := addPts(tx, "TP2 ≥ 3R", 5)
-    if x.newsOk
-        int nm = x.newsMacro * d
-        int np = nm >= 25 ? 8 : nm >= 10 ? 4 : nm <= -25 ? -8 : nm <= -10 ? -4 : 0
-        if np != 0
-            sc += np
-            tx := addPts(tx, (np > 0 ? "news + macro agree (" : "news + macro against (") + str.tostring(x.newsMacro) + ")", np)
-    [sc, tx]
+    int cv = x.cvdAgree ? 5 : 0
+    int t2 = s.rr2 >= 3 ? 5 : 0
+    int nm = x.newsOk ? x.newsMacro * s.dir : 0
+    int nwp = nm >= 25 ? 8 : nm >= 10 ? 4 : nm <= -25 ? -8 : nm <= -10 ? -4 : 0
+    string tx = addIf(tx0, ht > 0 ? "with the HTF bias" : "against the HTF bias", ht)
+    tx := addIf(tx, "est. CVD agrees (last 5 bars)", cv)
+    tx := addIf(tx, "TP2 ≥ 3R", t2)
+    tx := addIf(tx, (nwp > 0 ? "news + macro agree (" : "news + macro against (") + str.tostring(x.newsMacro) + ")", nwp)
+    [sc0 + ht + cv + t2 + nwp, tx]
 
 // @function V2 confidence score, 0..100. PRIORS, uncalibrated, NOT a win probability. A missing optional item lowers the score; it never blocks the trade on its own.
 // @param s Signal with its plan.
@@ -2130,76 +1556,50 @@ scoreV2(Sig s, Rev r, string zones, float trigBody, V2Ctx x, V2Params p) =>
     string tx = "Confidence (priors, not a probability)"
     if s.model <= 2 and not na(r)
         SweepEvent e = r.sw
-        int g = r.grade == 2 ? 20 : 12
-        sc += g
-        tx := addPts(tx, (r.grade == 2 ? "strong" : "acceptable") + " sweep", g)
+        int g  = r.grade == 2 ? 20 : 12
         int k  = e.kind
         int pk = k >= 8 ? 10 : k >= 4 ? 8 : k == 3 ? 7 : k == 2 ? 5 : k == 1 ? 3 : 2
-        sc += pk
-        tx := addPts(tx, "pool " + poolName(e.kind, e.side, 1), pk)
-        if e.nPools >= 2
-            sc += 4
-            tx := addPts(tx, "pool confluence x" + str.tostring(e.nPools), 4)
+        int cf = e.nPools >= 2 ? 4 : 0
         int dp = r.dispSeen ? 10 : trigBody >= 0.8 ? 6 : 0
-        if dp > 0
-            sc += dp
-            tx := addPts(tx, r.dispSeen ? "displacement candle" : "strong trigger bar", dp)
-        if not na(r.mssBar)
-            sc += 10
-            tx := addPts(tx, "MSS confirmed", 10)
-        if not na(r.fvgBar) or not na(r.ifvgTop)
-            sc += 6
-            tx := addPts(tx, not na(r.fvgBar) ? "FVG in the move" : "IFVG reclaimed", 6)
+        int ms = not na(r.mssBar) ? 10 : 0
+        int fv = not na(r.fvgBar) or not na(r.ifvgTop) ? 6 : 0
         int stS = na(r.fSweep) ? 0 : r.fSweep.state * d
         int stA = na(r.fApproach) ? 0 : r.fApproach.state * d
         int best = math.max(stS, stA)
         int fl = best >= 3 ? 6 : best == 2 ? 3 : stS == -2 ? -4 : 0
-        if fl != 0
-            sc += fl
-            tx := addPts(tx, "sweep flow (est.)", fl)
         int rv = na(e.rvolMax) ? 0 : e.rvolMax >= 1.5 ? 5 : e.rvolMax >= 1.0 ? 3 : 0
-        if rv > 0
-            sc += rv
-            tx := addPts(tx, "sweep RVOL " + fmtPt(e.rvolMax), rv)
         int s5 = x.h5State == d ? 8 : x.h5State == -d ? -4 : 0
-        if s5 != 0
-            sc += s5
-            tx := addPts(tx, s5 > 0 ? "5M structure agrees" : "5M structure against", s5)
         int rg = x.regime == 0 ? 5 : x.regime == -d ? -5 : 0
-        if rg != 0
-            sc += rg
-            tx := addPts(tx, rg > 0 ? "ranging market (suits reversals)" : "against a trending market", rg)
         bool withVw = not na(x.vwap) and (d == 1 ? s.entry > x.vwap : s.entry < x.vwap)
         bool vwTgt  = not na(x.vwap) and not withVw and math.abs(x.vwap - s.entry) >= 1.5 * s.riskPts
-        if withVw or vwTgt
-            int vp = withVw ? 6 : 4
-            sc += vp
-            tx := addPts(tx, withVw ? "entry on the VWAP side" : "VWAP is a target ≥ 1.5R away", vp)
+        int vp = withVw ? 6 : vwTgt ? 4 : 0
+        sc += g + pk + cf + dp + ms + fv + fl + rv + s5 + rg + vp
+        tx := addPts(tx, (r.grade == 2 ? "strong" : "acceptable") + " sweep", g)
+        tx := addPts(tx, "pool " + poolName(e.kind, e.side, 1), pk)
+        tx := addIf(tx, "pool confluence x" + str.tostring(e.nPools), cf)
+        tx := addIf(tx, r.dispSeen ? "displacement candle" : "strong trigger bar", dp)
+        tx := addIf(tx, "MSS confirmed", ms)
+        tx := addIf(tx, not na(r.fvgBar) ? "FVG in the move" : "IFVG reclaimed", fv)
+        tx := addIf(tx, "sweep flow (est.)", fl)
+        tx := addIf(tx, "sweep RVOL " + fmtPt(e.rvolMax), rv)
+        tx := addIf(tx, s5 > 0 ? "5M structure agrees" : "5M structure against", s5)
+        tx := addIf(tx, rg > 0 ? "ranging market (suits reversals)" : "against a trending market", rg)
+        tx := addIf(tx, withVw ? "entry on the VWAP side" : "VWAP is a target ≥ 1.5R away", vp)
     else
         int zp = str.contains(zones, "local sweep") ? 16 : str.contains(zones, "FVG") or str.contains(zones, "VWAP") ? 14 : 0
-        sc += zp
-        tx := addPts(tx, "pullback into " + zones, zp)
         int nz = (str.contains(zones, "VWAP") ? 1 : 0) + (str.contains(zones, "FVG") ? 1 : 0) + (str.contains(zones, "local sweep") ? 1 : 0)
-        if nz >= 2
-            sc += 6
-            tx := addPts(tx, "zone confluence", 6)
-        if trigBody >= 0.8
-            sc += 6
-            tx := addPts(tx, "strong resumption bar", 6)
-        sc += 20
-        tx := addPts(tx, "5M structure + VWAP side (required)", 20)
+        int zc = nz >= 2 ? 6 : 0
+        int tb = trigBody >= 0.8 ? 6 : 0
         int rg = x.regime == d ? 8 : x.regime == -d ? -5 : 0
-        if rg != 0
-            sc += rg
-            tx := addPts(tx, rg > 0 ? "trending market" : "1M tape trending against", rg)
+        sc += zp + zc + tb + 20 + rg
+        tx := addPts(tx, "pullback into " + zones, zp)
+        tx := addIf(tx, "zone confluence", zc)
+        tx := addIf(tx, "strong resumption bar", tb)
+        tx := addPts(tx, "5M structure + VWAP side (required)", 20)
+        tx := addIf(tx, rg > 0 ? "trending market" : "1M tape trending against", rg)
     [sc2, tx2] = ctxTail(sc, tx, s, x)
-    sc := sc2
-    tx := tx2
-    if s.model == 1
-        sc -= p.earlyPenalty
-        tx := addPts(tx, "early: structure not confirmed yet", -p.earlyPenalty)
-    sc := math.max(0, math.min(100, sc))
-    [sc, tx]
+    int ep = s.model == 1 ? -p.earlyPenalty : 0
+    [math.max(0, math.min(100, sc2 + ep)), addIf(tx2, "early: structure not confirmed yet", ep)]
 
 // @function Grade from a score.
 // @param sc Score.
@@ -2227,13 +1627,7 @@ modelText(int m) =>
 // @param st Status code.
 // @returns Text.
 sigStatusText(int st) =>
-    string s = switch st
-        1  => "TP1 hit · stop at entry"
-        2  => "TP2 hit ✓"
-        -1 => "stopped ✗"
-        -2 => "TP1 ✓ then break-even"
-        3  => "timed out"
-        => "running"
+    string s = st == 1 ? "TP1 hit · stop at entry" : st == 2 ? "TP2 hit ✓" : st == -1 ? "stopped ✗" : st == -2 ? "TP1 ✓ then break-even" : st == 3 ? "timed out" : "running"
     s
 
 // @function Follows a signal bar by bar (from the bar after the signal; the order fills at that bar's open). Stop is checked first when a bar touches both (conservative).
@@ -2250,14 +1644,7 @@ sigTrack(Sig s, float h, float l, int bi, int maxBars) =>
         bool  hitS = d == 1 ? l <= stp : h >= stp
         bool  hit1 = d == 1 ? h >= s.tp1 : l <= s.tp1
         bool  hit2 = d == 1 ? h >= s.tp2 : l <= s.tp2
-        if hitS
-            s.status := s.status == 1 ? -2 : -1
-        else if hit2
-            s.status := 2
-        else if hit1 and s.status == 0
-            s.status := 1
-        else if bi - s.bar >= maxBars
-            s.status := 3
+        s.status := hitS ? (s.status == 1 ? -2 : -1) : hit2 ? 2 : hit1 and s.status == 0 ? 1 : bi - s.bar >= maxBars ? 3 : s.status
     s.status
 
 
@@ -2339,19 +1726,16 @@ type NewsPack
 trimS(string x) => str.match(x, "\\S(?:.*\\S)?")
 
 newsTime(string tok, int y, int m, int d) =>
-    int res = na
-    if str.contains(tok, ":")
-        array<string> hm = str.split(tok, ":")
-        if hm.size() == 2
-            float hh = str.tonumber(hm.get(0))
-            float mi = str.tonumber(hm.get(1))
-            if not na(hh) and not na(mi) and not na(y)
-                res := timestamp("America/New_York", y, m, d, int(hh), int(mi))
-    else
-        float u = str.tonumber(tok)
-        if not na(u)
-            res := int(u) * 1000
+    array<string> hm = str.split(tok, ":")
+    bool  isHm = str.contains(tok, ":") and hm.size() == 2
+    float hh   = isHm ? str.tonumber(hm.get(0)) : na
+    float mi   = isHm ? str.tonumber(hm.get(1)) : na
+    float u    = str.contains(tok, ":") ? na : str.tonumber(tok)
+    int   res  = not na(hh) and not na(mi) and not na(y) ? timestamp("America/New_York", y, m, d, int(hh), int(mi)) : not na(u) ? int(u) * 1000 : na
     res
+
+// Field i of a ~ list, trimmed ("" when missing).
+fld(array<string> f, int i) => f.size() > i ? trimS(f.get(i)) : ""
 
 newsInt(string tok) =>
     string t = str.replace_all(tok, "+", "")
@@ -2370,69 +1754,42 @@ newsInt(string tok) =>
 parseNews(string code, int nowT) =>
     NewsPack p = NewsPack.new(evs = array.new<NewsEv>())
     string c = str.replace_all(str.replace_all(code, "\r", ""), "\n", "|")
-    if str.length(trimS(c)) > 0
-        array<string> parts = str.split(c, "|")
-        string dayS = na(nowT) ? "" : str.format_time(nowT, "yyyy-MM-dd", "America/New_York")
-        for tk in parts
-            string s0 = trimS(tk)
-            if str.startswith(s0, "day=")
-                dayS := trimS(str.substring(s0, 4))
-        int y  = int(str.tonumber(str.substring(dayS, 0, 4)))
-        int mo = int(str.tonumber(str.substring(dayS, 5, 7)))
-        int dd = int(str.tonumber(str.substring(dayS, 8, 10)))
-        p.day := dayS
-        if na(y) or na(mo) or na(dd)
-            p.err := "day= must be yyyy-MM-dd"
-        for tk in parts
-            string s0 = trimS(tk)
-            int    eq = str.pos(s0, "=")
-            if not na(eq) and eq > 0
-                string k = str.lower(trimS(str.substring(s0, 0, eq)))
-                string v = trimS(str.substring(s0, eq + 1))
-                if k == "gen"
-                    float g = str.tonumber(v)
-                    p.gen := na(g) ? na : int(g) * 1000
-                    p.ok  := true
-                else if k == "score"
-                    float sc = str.tonumber(str.replace_all(v, "+", ""))
-                    p.score := na(sc) ? na : math.max(-100.0, math.min(100.0, sc))
-                    p.ok    := true
-                else if k == "src"
-                    p.src := v
-                else if k == "hl"
-                    array<string> f = str.split(v, "~")
-                    int ht = f.size() > 2 ? newsTime(trimS(f.get(2)), y, mo, dd) : na
-                    if f.size() >= 1 and (p.hl == "" or (not na(ht) and (na(p.hlT) or ht >= p.hlT)))
-                        p.hl       := trimS(f.get(0))
-                        p.hlSrc    := f.size() > 1 ? trimS(f.get(1)) : ""
-                        p.hlT      := ht
-                        p.hlInterp := f.size() > 3 ? newsInt(trimS(f.get(3))) : na
-                        p.ok       := true
-                else if k == "ev"
-                    array<string> f = str.split(v, "~")
-                    if f.size() >= 2
-                        int et = newsTime(trimS(f.get(0)), y, mo, dd)
-                        if na(et)
-                            p.err := "event time not readable: " + f.get(0)
-                        else
-                            NewsEv e = NewsEv.new(t = et, name = trimS(f.get(1)))
-                            if f.size() > 2
-                                e.impact := str.upper(trimS(f.get(2)))
-                            if f.size() > 3
-                                e.actual := trimS(f.get(3))
-                            if f.size() > 4
-                                e.forecast := trimS(f.get(4))
-                            if f.size() > 5
-                                e.previous := trimS(f.get(5))
-                            if f.size() > 6
-                                e.interp := newsInt(trimS(f.get(6)))
-                            if f.size() > 7
-                                e.source := trimS(f.get(7))
-                            p.evs.push(e)
-                            p.ok := true
-        if na(p.gen) and p.ok and not na(y)
-            p.gen      := timestamp("America/New_York", y, mo, dd, 9, 15)
-            p.genTyped := true
+    array<string> parts = str.split(c, "|")
+    string dayS = na(nowT) ? "" : str.format_time(nowT, "yyyy-MM-dd", "America/New_York")
+    for tk in parts
+        string s0 = trimS(tk)
+        dayS := str.startswith(s0, "day=") ? trimS(str.substring(s0, 4)) : dayS
+    string d10 = str.length(dayS) >= 10 ? dayS : "xxxx-xx-xx"
+    int y  = int(str.tonumber(str.substring(d10, 0, 4)))
+    int mo = int(str.tonumber(str.substring(d10, 5, 7)))
+    int dd = int(str.tonumber(str.substring(d10, 8, 10)))
+    p.day := dayS
+    p.err := na(y) or na(mo) or na(dd) ? "day= must be yyyy-MM-dd" : ""
+    for tk in parts
+        string s0 = trimS(tk)
+        int    eq = nz(str.pos(s0, "="), -1)
+        string k  = eq > 0 ? str.lower(trimS(str.substring(s0, 0, eq))) : ""
+        string v  = eq > 0 ? trimS(str.substring(s0, eq + 1)) : ""
+        float  nv = str.tonumber(str.replace_all(v, "+", ""))
+        array<string> f = str.split(v, "~")
+        p.gen   := k == "gen" ? (na(nv) ? na : int(nv) * 1000) : p.gen
+        p.score := k == "score" ? (na(nv) ? na : math.max(-100.0, math.min(100.0, nv))) : p.score
+        p.src   := k == "src" ? v : p.src
+        p.ok    := p.ok or k == "gen" or k == "score"
+        int  ht    = k == "hl" ? newsTime(fld(f, 2), y, mo, dd) : na
+        bool hlNew = k == "hl" and (p.hl == "" or (not na(ht) and (na(p.hlT) or ht >= p.hlT)))
+        p.hl       := hlNew ? fld(f, 0) : p.hl
+        p.hlSrc    := hlNew ? fld(f, 1) : p.hlSrc
+        p.hlT      := hlNew ? ht : p.hlT
+        p.hlInterp := hlNew ? newsInt(fld(f, 3)) : p.hlInterp
+        int  et    = k == "ev" and f.size() >= 2 ? newsTime(fld(f, 0), y, mo, dd) : na
+        p.err      := k == "ev" and f.size() >= 2 and na(et) ? "event time not readable: " + fld(f, 0) : p.err
+        if not na(et)
+            p.evs.push(NewsEv.new(t = et, name = fld(f, 1), impact = f.size() > 2 ? str.upper(fld(f, 2)) : "M", actual = fld(f, 3), forecast = fld(f, 4), previous = fld(f, 5), interp = newsInt(fld(f, 6)), source = fld(f, 7)))
+        p.ok := p.ok or hlNew or not na(et)
+    if na(p.gen) and p.ok and not na(y)
+        p.gen      := timestamp("America/New_York", y, mo, dd, 9, 15)
+        p.genTyped := true
     p
 
 // @function Interpretation text.
@@ -2495,62 +1852,43 @@ orbStep(Orb o, V2Bar b, float lvl, float buf, float tol, int needCloses, float m
     int   ev = 0
     int   d  = o.dir
     float sA = b.sAtr
-    if not na(lvl) and not na(sA) and sA > 0
-        bool  beyond = d == 1 ? b.c > lvl + buf : b.c < lvl - buf
-        bool  inside = d == 1 ? b.c < lvl - tol : b.c > lvl + tol
-        float ext    = d == 1 ? b.c - lvl : lvl - b.c
-        if o.state == 0 or o.state == -1
-            if inWin and beyond and o.attempts < maxAttempts
-                float rng = b.h - b.l
-                o.state     := 1
-                o.breakBar  := b.bi
-                o.nAcc      := 1
-                o.baseExt   := d == 1 ? b.l : b.h
-                o.dispBreak := d == 1 ? b.dispUp : b.dispDn
-                o.breakBody := math.abs(b.c - b.o) / sA
-                o.rvolBrk   := rvol
-                o.touchBar  := na
-                o.touchExt  := na
-                o.attempts  += 1
-                o.reason    := ""
-                bool strong = math.abs(b.c - b.o) >= p.momBody * sA and rng > 0 and (d == 1 ? b.c >= b.h - 0.25 * rng : b.c <= b.l + 0.25 * rng)
-                if needCloses <= 1 or strong
-                    if ext <= maxExtAtr * sA
-                        if allowEntry
-                            ev := 1
-                    else
-                        o.state := 2
-        else if o.state == 1 or o.state == 2
-            o.baseExt := d == 1 ? math.min(o.baseExt, b.l) : math.max(o.baseExt, b.h)
-            if inside
-                o.state  := -1
-                o.reason := "Breakout failed: close back inside the opening range"
-                ev := -1
-            else if b.bi - o.breakBar > expiry
-                o.state  := 3
-                o.reason := "No entry within " + str.tostring(expiry) + " bars of the breakout"
-            else
-                if o.state == 1
-                    if beyond
-                        o.nAcc += 1
-                    bool dirBar = d == 1 ? b.c > b.o : b.c < b.o
-                    if o.nAcc >= needCloses and beyond and dirBar
-                        if ext <= maxExtAtr * sA
-                            if allowEntry
-                                ev := 1
-                        else
-                            o.state := 2
-                if ev == 0
-                    bool touch = b.bi > o.breakBar and (d == 1 ? b.l <= lvl + tol : b.h >= lvl - tol)
-                    if touch
-                        if na(o.touchBar)
-                            o.touchBar := b.bi
-                        o.touchExt := na(o.touchExt) ? (d == 1 ? b.l : b.h) : d == 1 ? math.min(o.touchExt, b.l) : math.max(o.touchExt, b.h)
-                    if not na(o.touchBar)
-                        float rng2 = b.h - b.l
-                        bool  good = d == 1 ? b.c > b.o and b.c > lvl and b.c >= b.l + 0.5 * rng2 : b.c < b.o and b.c < lvl and b.c <= b.h - 0.5 * rng2
-                        if good and allowEntry
-                            ev := 2
+    bool  ok     = not na(lvl) and not na(sA) and sA > 0
+    bool  beyond = ok and (d == 1 ? b.c > lvl + buf : b.c < lvl - buf)
+    bool  inside = ok and (d == 1 ? b.c < lvl - tol : b.c > lvl + tol)
+    bool  near   = ok and (d == 1 ? b.c - lvl : lvl - b.c) <= maxExtAtr * sA
+    float rng    = b.h - b.l
+    if ok and (o.state == 0 or o.state == -1) and inWin and beyond and o.attempts < maxAttempts
+        bool strong = math.abs(b.c - b.o) >= p.momBody * sA and rng > 0 and (d == 1 ? b.c >= b.h - 0.25 * rng : b.c <= b.l + 0.25 * rng)
+        bool acc    = needCloses <= 1 or strong
+        o.state     := acc and not near ? 2 : 1
+        o.breakBar  := b.bi
+        o.nAcc      := 1
+        o.baseExt   := d == 1 ? b.l : b.h
+        o.dispBreak := d == 1 ? b.dispUp : b.dispDn
+        o.breakBody := math.abs(b.c - b.o) / sA
+        o.rvolBrk   := rvol
+        o.touchBar  := na
+        o.touchExt  := na
+        o.attempts  += 1
+        o.reason    := ""
+        ev := acc and near and allowEntry ? 1 : 0
+    else if ok and (o.state == 1 or o.state == 2)
+        bool expired = b.bi - o.breakBar > expiry
+        o.baseExt := d == 1 ? math.min(o.baseExt, b.l) : math.max(o.baseExt, b.h)
+        o.state   := inside ? -1 : expired ? 3 : o.state
+        o.reason  := inside ? "Breakout failed: close back inside the opening range" : expired ? "No entry within " + str.tostring(expiry) + " bars of the breakout" : o.reason
+        ev := inside ? -1 : 0
+        if not inside and not expired
+            bool dirBar = d == 1 ? b.c > b.o : b.c < b.o
+            o.nAcc += o.state == 1 and beyond ? 1 : 0
+            bool accNow = o.state == 1 and o.nAcc >= needCloses and beyond and dirBar
+            ev := accNow and near and allowEntry ? 1 : 0
+            o.state := accNow and not near ? 2 : o.state
+            bool touch = ev == 0 and b.bi > o.breakBar and (d == 1 ? b.l <= lvl + tol : b.h >= lvl - tol)
+            o.touchBar := touch and na(o.touchBar) ? b.bi : o.touchBar
+            o.touchExt := not touch ? o.touchExt : na(o.touchExt) ? (d == 1 ? b.l : b.h) : d == 1 ? math.min(o.touchExt, b.l) : math.max(o.touchExt, b.h)
+            bool good = d == 1 ? b.c > b.o and b.c > lvl and b.c >= b.l + 0.5 * rng : b.c < b.o and b.c < lvl and b.c <= b.h - 0.5 * rng
+            ev := ev == 0 and not na(o.touchBar) and good and allowEntry ? 2 : ev
     ev
 
 // @function What an ORB side still needs (board text).
@@ -2565,19 +1903,10 @@ orbStep(Orb o, V2Bar b, float lvl, float buf, float tol, int needCloses, float m
 // @param bi Current bar.
 // @returns Text.
 orbWhy(Orb o, float lvl, float buf, float tol, int needCloses, bool inWin, float closeNow, int expiry, int bi) =>
-    int    d  = o.dir
-    string nm = d == 1 ? "ORH" : "ORL"
-    string s  = ""
-    if na(lvl)
-        s := "ORB: opening range not complete yet"
-    else if o.state == 3
-        s := "ORB done today" + (o.reason == "" ? "" : " · " + o.reason)
-    else if o.state == 0 or o.state == -1
-        s := not inWin ? "ORB: outside the ORB window" : "ORB: needs a close " + (d == 1 ? "above " : "below ") + fmtPt(d == 1 ? lvl + buf : lvl - buf) + " (" + (d == 1 ? "+" : "") + fmtPt(lvl + d * buf - closeNow) + " pt)" + (o.state == -1 ? " · last breakout failed" : "")
-    else if o.state == 1
-        s := "ORB: " + nm + " broken ✓ · " + str.tostring(o.nAcc) + "/" + str.tostring(needCloses) + " closes beyond, or retest " + nm + " " + fmtPt(lvl) + " ±" + fmtPt(tol) + " (" + str.tostring(math.max(0, expiry - (bi - o.breakBar))) + " bars left)"
-    else
-        s := "ORB: accepted / extended → retest " + nm + " " + fmtPt(lvl) + " ±" + fmtPt(tol) + " with a " + (d == 1 ? "bullish" : "bearish") + " close" + (na(o.touchBar) ? "" : " · retesting") + " (" + str.tostring(math.max(0, expiry - (bi - o.breakBar))) + " bars left)"
+    int    d    = o.dir
+    string nm   = d == 1 ? "ORH" : "ORL"
+    string left = na(o.breakBar) ? "" : " (" + str.tostring(math.max(0, expiry - (bi - o.breakBar))) + " bars left)"
+    string s    = na(lvl) ? "ORB: opening range not complete yet" : o.state == 3 ? "ORB done today" + (o.reason == "" ? "" : " · " + o.reason) : o.state <= 0 ? (not inWin ? "ORB: outside the ORB window" : "ORB: needs a close " + (d == 1 ? "above " : "below ") + fmtPt(d == 1 ? lvl + buf : lvl - buf) + " (" + (d == 1 ? "+" : "") + fmtPt(lvl + d * buf - closeNow) + " pt)" + (o.state == -1 ? " · last breakout failed" : "")) : o.state == 1 ? "ORB: " + nm + " broken ✓ · " + str.tostring(o.nAcc) + "/" + str.tostring(needCloses) + " closes beyond, or retest " + nm + " " + fmtPt(lvl) + " ±" + fmtPt(tol) + left : "ORB: accepted / extended → retest " + nm + " " + fmtPt(lvl) + " ±" + fmtPt(tol) + " with a " + (d == 1 ? "bullish" : "bearish") + " close" + (na(o.touchBar) ? "" : " · retesting") + left
     s
 
 // @function ORB confidence score, 0..100. PRIORS, uncalibrated, NOT a win probability.
@@ -2588,38 +1917,25 @@ orbWhy(Orb o, float lvl, float buf, float tol, int needCloses, bool inWin, float
 // @param p V2Params.
 // @returns [score, breakdown]
 scoreOrb(Sig s, Orb o, float orRangeAtr, V2Ctx x, V2Params p) =>
-    int    d  = s.dir
-    int    sc = 20
-    string tx = addPts("Confidence (priors, not a probability)", s.tag == "RETEST" ? "breakout, then a retest that held (required)" : "breakout accepted (required)", 20)
-    if s.tag == "RETEST"
-        sc += 6
-        tx := addPts(tx, "retest entry (tighter stop)", 6)
-    int dp = o.dispBreak ? 8 : nz(o.breakBody) >= 0.8 ? 5 : 0
-    if dp > 0
-        sc += dp
-        tx := addPts(tx, o.dispBreak ? "displacement breakout candle" : "strong breakout bar", dp)
-    int rv = na(o.rvolBrk) ? 0 : o.rvolBrk >= 1.5 ? 8 : o.rvolBrk >= 1.0 ? 4 : o.rvolBrk < 0.7 ? -4 : 0
-    if rv != 0
-        sc += rv
-        tx := addPts(tx, "breakout RVOL " + fmtPt(o.rvolBrk), rv)
-    if not na(x.vwap)
-        bool withVw = d == 1 ? s.entry > x.vwap : s.entry < x.vwap
-        int  vp     = withVw ? 8 : -6
-        sc += vp
-        tx := addPts(tx, withVw ? "entry on the VWAP side" : "entry on the wrong side of VWAP", vp)
-    int s5 = x.h5State == d ? 8 : x.h5State == -d ? -4 : 0
-    if s5 != 0
-        sc += s5
-        tx := addPts(tx, s5 > 0 ? "5M structure agrees" : "5M structure against", s5)
-    int rg = x.regime == d ? 5 : x.regime == -d ? -3 : 0
-    if rg != 0
-        sc += rg
-        tx := addPts(tx, rg > 0 ? "1M tape trending with the break" : "1M tape trending against", rg)
-    int wd = na(orRangeAtr) ? 0 : orRangeAtr <= 2.0 ? 4 : orRangeAtr >= 4.0 ? -4 : 0
-    if wd != 0
-        sc += wd
-        tx := addPts(tx, wd > 0 ? "tight opening range (" + fmtPt(orRangeAtr) + "×ATR)" : "wide opening range (" + fmtPt(orRangeAtr) + "×ATR)", wd)
-    [sc2, tx2] = ctxTail(sc, tx, s, x)
+    int  d  = s.dir
+    bool rt = s.tag == "RETEST"
+    int  rp = rt ? 6 : 0
+    int  dp = o.dispBreak ? 8 : nz(o.breakBody) >= 0.8 ? 5 : 0
+    int  rv = na(o.rvolBrk) ? 0 : o.rvolBrk >= 1.5 ? 8 : o.rvolBrk >= 1.0 ? 4 : o.rvolBrk < 0.7 ? -4 : 0
+    bool withVw = not na(x.vwap) and (d == 1 ? s.entry > x.vwap : s.entry < x.vwap)
+    int  vp = na(x.vwap) ? 0 : withVw ? 8 : -6
+    int  s5 = x.h5State == d ? 8 : x.h5State == -d ? -4 : 0
+    int  rg = x.regime == d ? 5 : x.regime == -d ? -3 : 0
+    int  wd = na(orRangeAtr) ? 0 : orRangeAtr <= 2.0 ? 4 : orRangeAtr >= 4.0 ? -4 : 0
+    string tx = addPts("Confidence (priors, not a probability)", rt ? "breakout, then a retest that held (required)" : "breakout accepted (required)", 20)
+    tx := addIf(tx, "retest entry (tighter stop)", rp)
+    tx := addIf(tx, o.dispBreak ? "displacement breakout candle" : "strong breakout bar", dp)
+    tx := addIf(tx, "breakout RVOL " + fmtPt(o.rvolBrk), rv)
+    tx := addIf(tx, withVw ? "entry on the VWAP side" : "entry on the wrong side of VWAP", vp)
+    tx := addIf(tx, s5 > 0 ? "5M structure agrees" : "5M structure against", s5)
+    tx := addIf(tx, rg > 0 ? "1M tape trending with the break" : "1M tape trending against", rg)
+    tx := addIf(tx, (wd > 0 ? "tight opening range (" : "wide opening range (") + fmtPt(orRangeAtr) + "×ATR)", wd)
+    [sc2, tx2] = ctxTail(20 + rp + dp + rv + vp + s5 + rg + wd, tx, s, x)
     [math.max(0, math.min(100, sc2)), tx2]
 
 
@@ -2632,13 +1948,12 @@ bool   allowView        = input.bool(true, "Above 1m: view-only mode", group = G
 
 // ═══════════════════════════════ INPUTS: V2 ENTRY ENGINE ══════════════════
 string G_ENG = "Entries (v2)"
-string engineIn   = input.string("v2 · three entry models", "Engine", options = ["v2 · three entry models", "Legacy (v1)"], group = G_ENG, tooltip = "v2: EARLY, CONFIRMED and CONTINUATION entries with A+/A/B grades. Legacy: the previous sweep → MSS → FVG retest logic, unchanged (use it in the strategy to compare old vs new on the same chart).")
 bool   useEarly   = input.bool(true, "EARLY", group = G_ENG, inline = "mdl")
 bool   useConf    = input.bool(true, "CONFIRMED", group = G_ENG, inline = "mdl")
 bool   useCont    = input.bool(true, "CONTINUATION", group = G_ENG, inline = "mdl")
 string minGradeIn = input.string("B", "Show signals graded at least", options = ["B", "A", "A+"], group = G_ENG, tooltip = "B = early or developing setup with more risk. A = good tradable setup. A+ = strongest confluence. Grades come from a weighted score (priors, not a win probability).")
 bool   sessFilter = input.bool(true, "Signal only inside these hours", group = G_ENG, inline = "ss")
-string sigSess    = input.session("0930-1600", "", group = G_ENG, inline = "ss", tooltip = "New York time. Setups still build outside the window; only the signal is held back. Legacy ignores this.")
+string sigSess    = input.session("0930-1600", "", group = G_ENG, inline = "ss", tooltip = "New York time. Setups still build outside the window; only the signal is held back.")
 bool   oneAtATime = input.bool(true, "One trade at a time", group = G_ENG, tooltip = "No new signal while the last one is open (until its stop, TP2 or time-out). The strategy trades the same way.")
 int    maxTradeBars = input.int(60, "Open signal times out after N bars", minval = 5, maxval = 500, group = G_ENG)
 
@@ -2751,8 +2066,7 @@ float  w30       = input.float(0.25, "B: 30M weight", minval = 0.0, step = 0.05,
 float  thr       = input.float(0.25, "Bullish / bearish threshold", minval = 0.0, maxval = 1.0, step = 0.05, group = G_B)
 float  strongThr = input.float(0.60, "Strong threshold", minval = 0.0, maxval = 1.0, step = 0.05, group = G_B)
 
-string G_PD = "Premium / discount (display only)"
-float  eqBand    = input.float(0.05, "Equilibrium band ± around 50%", minval = 0.0, maxval = 0.5, step = 0.01, group = G_PD)
+string G_PD = "Dealing range (display only)"
 bool   showRange = input.bool(false, "Plot the dealing range (30M; above 30M the lowest HTF shown)", group = G_PD)
 
 // ═══════════════════════════════ INPUTS: PHASE 3 ══════════════════════════
@@ -2799,10 +2113,8 @@ float  ofExhShift  = input.float(0.10, "Exhaustion: imbalance weakens by ≥", m
 int    ofApproach  = input.int(10, "Approach window (bars)", minval = 2, maxval = 50, group = G_OF)
 int    impactDepth = input.int(100, "Impact baseline: samples per 30-min bucket", minval = 10, maxval = 500, group = G_OF)
 int    impactMin   = input.int(20, "Impact baseline: min samples", minval = 5, maxval = 500, group = G_OF)
-float  retestImbMin = input.float(-0.10, "Entry check: retest I ≥ (longs; mirrored for shorts)", minval = -1.0, maxval = 1.0, step = 0.01, group = G_OF)
 
 string G_EX = "Execution (1M)"
-bool   allowUnconf = input.bool(false, "Also build setups from unconfirmed sweeps", group = G_EX)
 float  dispBodyAtr = input.float(1.2, "Displacement: body ≥ x × ATR", minval = 0.1, step = 0.1, group = G_EX)
 float  dispBodyPct = input.float(0.60, "Displacement: body ≥ share of range", minval = 0.1, maxval = 1.0, step = 0.05, group = G_EX)
 int    mssLen      = input.int(2, "MSS: 1M swing pivot length", minval = 1, maxval = 10, group = G_EX)
@@ -2810,24 +2122,16 @@ int    mssWindow   = input.int(20, "MSS within N bars of the sweep", minval = 1,
 int    fvgMinTicks = input.int(2, "FVG min size: ticks", minval = 0, group = G_EX, inline = "fvg")
 float  fvgMinAtr   = input.float(0.25, "or x × ATR (larger wins)", minval = 0.0, step = 0.05, group = G_EX, inline = "fvg")
 int    fvgExpiry   = input.int(60, "FVG expires after N bars", minval = 1, maxval = 250, group = G_EX)
-int    fvgGrace    = input.int(2, "FVG may complete up to N bars after the MSS", minval = 0, maxval = 5, group = G_EX)
-bool   requireFlow = input.bool(true, "Require the order-flow entry check", group = G_EX, tooltip = "Turn off only to test how much the estimated order-flow check adds (ablation).")
-string entryIn     = input.string("E3 next-bar market", "Entry method", options = ["E3 next-bar market", "E1 FVG edge", "E2 FVG 50%"], group = G_EX)
 
 string G_RK = "Risk & score"
-string stopIn     = input.string("Sweep extreme", "Stop anchor", options = ["Sweep extreme", "FVG far edge"], group = G_RK)
 int    stopTicks  = input.int(2, "Stop buffer: ticks", minval = 0, group = G_RK, inline = "sb")
 float  stopAtr    = input.float(0.10, "or x × ATR (larger wins)", minval = 0.0, step = 0.01, group = G_RK, inline = "sb")
 float  maxRAtr    = input.float(3.0, "Skip if risk > x × ATR", minval = 0.1, step = 0.1, group = G_RK)
 float  minRAtr    = input.float(0.5, "Skip if risk < x × ATR", minval = 0.0, step = 0.1, group = G_RK)
-float  tp2MinR    = input.float(2.0, "TP2: nearest pool at least x R", minval = 1.0, step = 0.5, group = G_RK)
 float  riskUsd    = input.float(100, "Risk per trade ($)", minval = 1, step = 10, group = G_RK)
 int    maxQty     = input.int(5, "Max contracts", minval = 1, maxval = 50, group = G_RK)
 float  pointValue = input.float(2.0, "$ per point per contract (MNQ = 2)", minval = 0.1, step = 0.1, group = G_RK)
-int    minScore   = input.int(50, "Min score to signal (priors, not a probability)", minval = 0, maxval = 100, group = G_RK)
-int    entryMethod = entryIn == "E1 FVG edge" ? 1 : entryIn == "E2 FVG 50%" ? 2 : 3
-int    stopAnchor  = stopIn == "FVG far edge" ? 2 : 1
-bool   v2          = engineIn != "Legacy (v1)"
+bool   v2          = true   // the v1 legacy entry engine was removed: TradingView allows at most 550 code scopes per script
 int    minGrade    = minGradeIn == "A+" ? 3 : minGradeIn == "A" ? 2 : 1
 
 // ═══════════════════════════════ INPUTS: DISPLAY ══════════════════════════
@@ -2855,13 +2159,11 @@ bool   alertValid  = input.bool(false, "alert() on valid sweeps (info, not an en
 string G_DS = "Display: setups & alerts"
 bool   showSignals  = input.bool(true, "Show signals with entry / stop / targets", group = G_DS)
 bool   showZones    = input.bool(true, "Show armed FVG zones", group = G_DS)
-bool   showRejects  = input.bool(false, "Mark rejected setups (✗, tap for reason)", group = G_DS)
 bool   alertSignals = input.bool(true, "alert() on signals (create one alert: Any alert() function call)", group = G_DS)
 
 string G_X = "Exit test"
 string bndTf      = input.string("Off", "Show HTF bar boundaries", options = ["Off", "4H", "1H", "30M"], group = G_X)
-bool   logUpdates = input.bool(false, "Log every HTF update to Pine Logs", group = G_X)
-bool   logLiq     = input.bool(false, "Log liquidity pools & events to Pine Logs", group = G_X)
+bool   logUpdates = input.bool(false, "Lookahead self-check (writes to Pine Logs only if a violation is found)", group = G_X)
 
 var V2Params v2P = V2Params.new(strongDepth = v2StrongDepth, maxDepth = v2MaxDepth, strongReclaim = v2StrongRecl, maxReclaim = v2MaxRecl, wickMin = wickMin, earlyWindow = earlyWindow, earlyBody = earlyBody, earlyWick = earlyWick, earlyPenalty = earlyPenalty, mssWindow = mssWindow, momBody = momBody, retestExpiry = retestExpiry, fvgMinTicks = fvgMinTicks, fvgMinAtr = fvgMinAtr, stopTicks = stopTicks, stopAtr = stopAtr, minRAtr = v2MinRAtr, maxRAtr = maxRAtr, tp1R = tp1R, tp2R = tp2R, minRoomR = minRoomR, pointValue = pointValue, riskUsd = riskUsd, maxQty = maxQty, scoreB = scoreB, scoreA = scoreA, scoreAp = scoreAp, pbMinAtr = pbMinAtr, contBody = contBody, pbWindow = pbWindow, contCooldown = contCooldown)
 
@@ -2965,12 +2267,8 @@ int   alDir   = allTf ? dirF : dirP
 int   c4      = allTf ? c4f : c4p
 int   c1      = allTf ? c1f : c1p
 int   c30     = allTf ? c30f : c30p
-int   tagLong  = trendTag(1, biasLbl)
-int   tagShort = trendTag(-1, biasLbl)
-// Dealing range for premium / discount: the lowest HTF the chart can show.
+// Dealing range (plotted with "Plot the dealing range"): the lowest HTF the chart can show.
 HtfState hR = ok30 ? h30 : ok1 ? h1 : h4
-string rangeTf   = ok30 ? "30M" : ok1 ? "1H" : ok4 ? "4H" : "n/a"
-float pd       = premiumDiscount(close, hR.swingHigh, hR.swingLow)
 
 // ═══════════════════════════════ UPDATE DETECTION & SELF-CHECKS ═══════════
 int   tc4  = h4.closeTime
@@ -3095,7 +2393,6 @@ var array<Pool>       highPools = array.new<Pool>()
 var array<Pool>       lowPools  = array.new<Pool>()
 var array<SweepEvent> pending   = array.new<SweepEvent>()
 var array<SweepEvent> hist      = array.new<SweepEvent>()
-array<SweepEvent>     resolvedNow = array.new<SweepEvent>()   // legacy setups
 array<SweepEvent>     revNow      = array.new<SweepEvent>()   // v2 reversal setups
 bool tapLow  = false   // v2: this bar swept a local / 1M swing low and closed back above (continuation zone for longs)
 bool tapHigh = false
@@ -3132,28 +2429,17 @@ handleResolved(SweepEvent e) =>
         bool up = e.dir == 1
         line.new(e.extremeTime, e.level, time, e.level, xloc = xloc.bar_time, color = color.new(col, 30), style = line.style_dotted)
         label.new(time, e.extreme, (useG ? (g2 == 2 ? "✓ Sweep strong" : g2 == 1 ? "~ Sweep ok" : "✗ Sweep weak") : sweepClassShort(e.cls)) + (up ? " ▲" : " ▼") + "\n" + e.pools, xloc = xloc.bar_time, style = up ? label.style_label_up : label.style_label_down, color = color.new(col, 15), textcolor = color.white, size = size.small, tooltip = tip)
-    if logLiq
-        log.info("[EVENT] " + e.id + " | " + str.replace_all(tip, "\n", " | "))
     if alertValid and e.cls == 1
         alert("MNQ VALID SWEEP | id=" + e.id + " | dir=" + (e.dir == 1 ? "LONG" : "SHORT") + " | pools=" + e.pools + " | level=" + str.tostring(e.level, format.mintick) + " | extreme=" + str.tostring(e.extreme, format.mintick) + " | RVOL=" + fmtN(e.rvolMax) + " | bias=" + biasLabelText(biasLbl) + " (" + trendTagText(e.trendTag) + ") | info only, not an entry", alert.freq_once_per_bar_close)
     true
 
-logPool(string what, int kind, int side, float level) =>
-    if logLiq
-        log.info("[POOL] " + what + " " + poolName(kind, side, 1) + " " + str.tostring(level, format.mintick) + " at " + str.format_time(time, "EEE MM-dd HH:mm", "America/New_York") + " NY")
-    true
-
 addLevel(SessionRange s, int kind) =>
-    if addLevelPool(highPools, s.hi, 1, kind, s.hiTime, bar_index, close)
-        logPool("new", kind, 1, s.hi)
-    if addLevelPool(lowPools, s.lo, -1, kind, s.loTime, bar_index, close)
-        logPool("new", kind, -1, s.lo)
-    true
+    addLevelPool(highPools, s.hi, 1, kind, s.hiTime, bar_index, close)
+    addLevelPool(lowPools, s.lo, -1, kind, s.loTime, bar_index, close)
 
 if barstate.isconfirmed
     // 1) Ready after the first CME day roll seen on the chart: every pool is then built from complete data.
-    if dayRoll and bar_index > 0
-        liqReady := true
+    liqReady := liqReady or (dayRoll and bar_index > 0)
 
     // 2) RVOL (median of previous sessions only, then this bar is stored). 1m only.
     if execTf
@@ -3177,18 +2463,14 @@ if barstate.isconfirmed
             for side in array.from(1, -1)
                 array<Pool> pools = side == 1 ? highPools : lowPools
                 array<Pool> hits  = takePenetrated(pools, high, low, minPen, bar_index)
-                if hits.size() > 0
-                    for q in hits
-                        if q.kind <= 1 and (side == -1 ? close > q.level : close < q.level)
-                            if side == -1
-                                tapLow := true
-                            else
-                                tapHigh := true
-                    int pi = pendingIdx(side)
-                    if pi >= 0
-                        attachPools(pending.get(pi), hits)
-                    else
-                        pending.push(startSweep(hits, side, bar_index, time, v2 ? sAtr : atrPrev, minPen, v2 ? v2MaxDepth : depthAtr))
+                for q in hits
+                    tapLow  := tapLow or (side == -1 and q.kind <= 1 and close > q.level)
+                    tapHigh := tapHigh or (side == 1 and q.kind <= 1 and close < q.level)
+                int pi = hits.size() > 0 ? pendingIdx(side) : -2
+                if pi >= 0
+                    attachPools(pending.get(pi), hits)
+                else if pi == -1
+                    pending.push(startSweep(hits, side, bar_index, time, v2 ? sAtr : atrPrev, minPen, v2 ? v2MaxDepth : depthAtr))
 
             // 4b) Advance pending events by this bar; resolve when the rules allow
             if pending.size() > 0
@@ -3196,11 +2478,8 @@ if barstate.isconfirmed
                     SweepEvent e = pending.get(i)
                     if updateSweep(e, open, high, low, close, bar_index, time, rvolNow, reclaimBars, failBars, wickMin, minRvol)
                         e.trendTag := trendTag(e.dir, biasLbl)
-                        if v2
-                            if e.cls <= 3
-                                revNow.push(e)
-                        else if e.cls == 1 or (allowUnconf and e.cls == 2)
-                            resolvedNow.push(e)
+                        if e.cls <= 3
+                            revNow.push(e)
                         pending.remove(i)
                         hist.push(e)
                         handleResolved(e)
@@ -3235,36 +2514,22 @@ if barstate.isconfirmed
         if endON
             addLevel(sON, 10)
         if newD
-            if addLevelPool(highPools, pdh, 1, 8, pdo, bar_index, close)
-                logPool("new", 8, 1, pdh)
-            if addLevelPool(lowPools, pdl, -1, 8, pdo, bar_index, close)
-                logPool("new", 8, -1, pdl)
+            addLevelPool(highPools, pdh, 1, 8, pdo, bar_index, close)
+            addLevelPool(lowPools, pdl, -1, 8, pdo, bar_index, close)
         if newW
-            if addLevelPool(highPools, pwh, 1, 9, pwo, bar_index, close)
-                logPool("new", 9, 1, pwh)
-            if addLevelPool(lowPools, pwl, -1, 9, pwo, bar_index, close)
-                logPool("new", 9, -1, pwl)
-        // 1M / 5M swing and EQ pools: 1m only (their ages are counted in 1m bars).
+            addLevelPool(highPools, pwh, 1, 9, pwo, bar_index, close)
+            addLevelPool(lowPools, pwl, -1, 9, pwo, bar_index, close)
+        // 1M / 5M swing and EQ pools: 1m only (their ages are counted in 1m bars). A na level is skipped inside.
         if execTf
-            if not na(ph1)
-                if addSwingPool(highPools, ph1, 1, 1, pt1, bar_index, close, eqTol, maxSwingPools) == 2
-                    logPool("equal highs", 3, 1, ph1)
-            if not na(pl1)
-                if addSwingPool(lowPools, pl1, -1, 1, pt1, bar_index, close, eqTol, maxSwingPools) == 2
-                    logPool("equal lows", 3, -1, pl1)
-            if new5 and not na(ph5)
-                if addSwingPool(highPools, ph5, 1, 2, pt5, bar_index, close, eqTol, maxSwingPools) == 2
-                    logPool("equal highs", 3, 1, ph5)
-            if new5 and not na(pl5)
-                if addSwingPool(lowPools, pl5, -1, 2, pt5, bar_index, close, eqTol, maxSwingPools) == 2
-                    logPool("equal lows", 3, -1, pl5)
+            addSwingPool(highPools, ph1, 1, 1, pt1, bar_index, close, eqTol, maxSwingPools)
+            addSwingPool(lowPools, pl1, -1, 1, pt1, bar_index, close, eqTol, maxSwingPools)
+            addSwingPool(highPools, new5 ? ph5 : na, 1, 2, pt5, bar_index, close, eqTol, maxSwingPools)
+            addSwingPool(lowPools, new5 ? pl5 : na, -1, 2, pt5, bar_index, close, eqTol, maxSwingPools)
 
             // v2 local liquidity: short pivots (L = MSS length), few and short-lived
-            if v2 and localMax > 0
-                if not na(ph2)
-                    addLocalPool(highPools, ph2, 1, pt2, bar_index, close, eqTol, localMax)
-                if not na(pl2)
-                    addLocalPool(lowPools, pl2, -1, pt2, bar_index, close, eqTol, localMax)
+            if localMax > 0
+                addLocalPool(highPools, ph2, 1, pt2, bar_index, close, eqTol, localMax)
+                addLocalPool(lowPools, pl2, -1, pt2, bar_index, close, eqTol, localMax)
                 pruneLocal(highPools, bar_index, localAge)
                 pruneLocal(lowPools, bar_index, localAge)
 
@@ -3347,13 +2612,8 @@ max_bars_back(bearTop, 300)
 max_bars_back(bearBot, 300)
 
 var FlowParams flowP = FlowParams.new(ofDomImb, ofDomRvol, ofAbsImb, ofAbsVol, ofAbsImpact, ofExhShift)
-var ExecParams execP = ExecParams.new(dispBodyAtr, dispBodyPct, mssWindow, fvgMinTicks, fvgMinAtr, fvgExpiry, fvgGrace, entryMethod, retestImbMin, stopAnchor, stopTicks, stopAtr, maxRAtr, minRAtr, tp2MinR, pointValue, riskUsd, maxQty, minScore, requireFlow)
 var ImpactBase impB  = execTf ? newImpactBase(impactDepth) : na   // 1m only
-var Setup longS  = na
-var Setup shortS = na
-var array<Setup> setupHist = array.new<Setup>()
 var FlowStats rollF = na
-var string lastSigId = ""
 
 // Window of `len` bars ending `back` bars ago (all closed bars).
 flowWin(int back, int len) =>
@@ -3368,83 +2628,16 @@ classified(FlowStats f, int extendDir, float priorImb) =>
     classifyFlow(f, impactPercentile(impB, bucket, f.impact, impactMin), extendDir, priorImb, flowP)
     f
 
-barAt(int i) =>
-    BarIn.new(bar_index - i, time[i], open[i], high[i], low[i], close[i], atr1[i], swHi2[i], swLo2[i], dispUp[i], dispDn[i], bodyAtr[i], fvgUp[i], low[i], high[i + 2], dispUp[i + 1], fvgDn[i], low[i + 2], high[i], dispDn[i + 1])
 
 px(float x) => na(x) ? "n/a" : str.tostring(x, format.mintick)
 
-sigText(Setup s) =>
-    s.id + "\nEntry " + px(s.entry) + (entryMethod == 3 ? " (market next bar, ≈ this close)" : " (limit)") + "\nStop " + px(s.stop) + " · risk " + fmtN(s.riskPts) + " pt\nTP1 " + px(s.tp1) + " (1R)\nTP2 " + px(s.tp2) + " (" + s.tp2Name + ")\nTP3 " + (na(s.tp3) ? "n/a" : px(s.tp3) + " (" + s.tp3Name + ")") + "\nSize " + str.tostring(s.qty) + " MNQ for $" + str.tostring(riskUsd) + " risk" + (s.qty == 0 ? " (1 contract risks more than the budget)" : "") + "\n\n" + s.reason + "\n\n" + s.scoreTxt
 
-armZone(Setup s) =>
-    if showZones and na(s.zone)
-        color c = s.dir == 1 ? bullCol : bearCol
-        s.zone := box.new(s.fvgBar - 2, s.fvgTop, bar_index + 1, s.fvgBot, xloc = xloc.bar_index, border_color = color.new(c, 50), bgcolor = color.new(c, 85), text = "FVG", text_size = size.tiny, text_color = color.new(color.white, 40), text_halign = text.align_right)
-    true
 
-closeZone(Setup s) =>
-    if not na(s.zone)
-        s.zone.set_right(bar_index)
-        if s.stage == -1
-            s.zone.set_bgcolor(color.new(neuCol, 88))
-            s.zone.set_border_color(color.new(neuCol, 60))
-    true
 
-drawSignal(Setup s) =>
-    if showSignals
-        bool  up = s.dir == 1
-        color c  = up ? bullCol : bearCol
-        int   x2 = bar_index + 30
-        color tpC = color.new(#4caf50, 10)
-        line.new(bar_index, s.entry, x2, s.entry, color = color.new(color.white, 20), width = 1)
-        line.new(bar_index, s.stop, x2, s.stop, color = color.new(#ff5252, 10), width = 1)
-        line.new(bar_index, s.tp1, x2, s.tp1, color = tpC, style = line.style_dotted)
-        line.new(bar_index, s.tp2, x2, s.tp2, color = tpC, style = line.style_dashed)
-        if not na(s.tp3)
-            line.new(bar_index, s.tp3, x2, s.tp3, color = tpC, style = line.style_solid)
-        label.new(bar_index, up ? low : high, (up ? "LONG " : "SHORT ") + str.tostring(s.score), style = up ? label.style_label_up : label.style_label_down, color = c, textcolor = color.white, size = size.normal, tooltip = sigText(s))
-    true
 
-rejectMark(Setup s) =>
-    if showRejects
-        label.new(bar_index, s.dir == 1 ? low : high, "✗", style = s.dir == 1 ? label.style_label_up : label.style_label_down, color = color.new(neuCol, 40), textcolor = color.white, size = size.tiny, tooltip = s.id + "\n" + s.reason)
-    true
 
-alertSignal(Setup s) =>
-    if alertSignals
-        alert("MNQ " + (s.dir == 1 ? "LONG" : "SHORT") + " | id=" + s.id + " | entry=" + px(s.entry) + (entryMethod == 3 ? " (market next bar)" : " (limit)") + " | stop=" + px(s.stop) + " | TP1=" + px(s.tp1) + " | TP2=" + px(s.tp2) + " | TP3=" + px(s.tp3) + " | risk=" + fmtN(s.riskPts) + "pt | qty=" + str.tostring(s.qty) + " | score=" + str.tostring(s.score) + "/100 (priors, not a probability) | " + trendTagText(s.trendTag) + " | order flow estimated", alert.freq_once_per_bar_close)
-    true
 
-// One live step of an active setup on a confirmed bar. Returns 1 on a signal.
-processSetup(Setup s) =>
-    int res = 0
-    int ev  = stepSetup(s, barAt(0), execP, true)
-    if ev == 1
-        armZone(s)
-    if ev == 2
-        int rlen = bar_index - s.touchBar + 1
-        FlowStats fr = classified(flowWin(0, rlen), 0, na)
-        float ep = entryPrice(s, close, entryMethod)
-        array<Pool> tg = s.dir == 1 ? highPools : lowPools
-        res := tryEntry(s, fr, barD, ep, atr1, tg, biasLbl, alCode, pd, eqBand, execP, bar_index, time)
-        if res == 1
-            drawSignal(s)
-    if s.stage == 2 and not na(s.zone)
-        s.zone.set_right(bar_index + 1)
-    if s.stage == 3 or s.stage == -1
-        closeZone(s)
-        if s.stage == -1
-            rejectMark(s)
-    res
 
-retire(Setup s, string why) =>
-    s.stage    := -1
-    s.reason   := why
-    s.doneBar  := bar_index
-    s.doneTime := time
-    closeZone(s)
-    setupHist.push(s)
-    true
 
 // ═══════════════════════════════ V3: MY TIME · NY OPENING RANGE ═══════════
 // Sessions are calculated in New York time (DST included). Every displayed time uses `tz`
@@ -3651,7 +2844,7 @@ ptsTxt(string nm, float v) => nm + " " + (v >= 0 ? "+" : "") + str.tostring(v, "
 string biasParts = ptsTxt("news", cNews) + (na(newsS) ? " (none)" : "") + " · " + ptsTxt("10Y", cYld) + " (" + (na(yBp) ? "n/a" : sgnF(yBp, "0.0") + "bp") + ") · " + ptsTxt("DXY", cDxy) + " (" + (na(dxyPct) ? "n/a" : sgnF(dxyPct, "0.00") + "%") + ")\n" + ptsTxt("semis", cSemi) + " (" + (na(smPct) ? "n/a" : sgnF(smPct, "0.00") + "%") + ") · " + ptsTxt("leader", cLead) + " (" + (na(ldPct) ? "n/a" : sgnF(ldPct, "0.00") + "%") + ") · " + ptsTxt("MNQ", cPx) + " · " + ptsTxt("VWAP", cVw) + " · " + ptsTxt("HTF", cStr)
 plot(dailyB, "Daily bias (-100..+100)", display = display.data_window)
 
-// ═══════════════════════════════ SIGNALS (shared by v2 and legacy) ════════
+// ═══════════════════════════════ SIGNALS ══════════════════════════════════
 array<Sig> signalsNow = array.new<Sig>()   // signals of this bar (the strategy build reads it)
 
 // Board state (an object, so helper functions can update it)
@@ -3662,8 +2855,6 @@ type Board
     string   live  = ""
 var Board bd = Board.new()
 
-toSig(Setup s) =>
-    Sig.new(id = s.id, model = 0, dir = s.dir, entry = s.entry, stop = s.stop, riskPts = s.riskPts, tp1 = s.tp1, tp2 = s.tp2, tp1Name = "1R", tp2Name = s.tp2Name, rr1 = 1.0, rr2 = s.riskPts > 0 ? math.abs(s.tp2 - s.entry) / s.riskPts : na, qty = s.qty, score = s.score, grade = 0, trendTag = s.trendTag, stopNote = "beyond the sweep extreme", scoreTxt = s.scoreTxt, reason = s.reason, bar = s.doneBar, t = s.doneTime)
 
 sigLabel(Sig s) => (s.dir == 1 ? "LONG " : "SHORT ") + (s.tag == "ORFB" ? "OR-FB " : "") + (s.model == 1 ? "EARLY" : s.model == 2 ? "CONF" : s.model == 3 ? "CONT" : s.model == 4 ? (s.tag == "RETEST" ? "ORB retest" : "ORB") : "v1") + (s.model > 0 ? " " + gradeText(s.grade) : "")
 planText(Sig s) => "Entry " + px(s.entry) + " (market at the next open)\nStop " + px(s.stop) + " · risk " + fmtN(s.riskPts) + " pt\nTP1 " + px(s.tp1) + " (" + fmtN(s.rr1) + "R · " + s.tp1Name + ")\nTP2 " + px(s.tp2) + " (" + fmtN(s.rr2) + "R · " + s.tp2Name + ")\nSize " + str.tostring(s.qty) + " MNQ for $" + str.tostring(riskUsd) + " risk"
@@ -3688,55 +2879,6 @@ alertSig(Sig s) =>
     true
 
 
-if execTf and barstate.isconfirmed and liqReady and not v2
-    // LEGACY (v1) ENGINE, unchanged.
-    // 1) New setups from sweeps decided on this bar. Bars between the sweep
-    //    extreme and now already closed, so they are replayed (no entries).
-    for e in resolvedNow
-        int k = bar_index - e.startBar
-        FlowStats fa = classified(flowWin(k + 1, ofApproach), 0, na)
-        FlowStats fs = classified(flowWin(0, k + 1), -e.dir, fa.imb)
-        Setup s = newSetup(e, fa, fs)
-        int back = bar_index - e.extremeBar
-        if back >= 1
-            for i = back to 1
-                if s.stage == 1 or s.stage == 2
-                    if stepSetup(s, barAt(i), execP, false) == 1
-                        armZone(s)
-        if e.dir == 1
-            if not na(longS)
-                retire(longS, "Replaced by a newer bullish sweep (" + e.id + ")")
-            longS := s
-        else
-            if not na(shortS)
-                retire(shortS, "Replaced by a newer bearish sweep (" + e.id + ")")
-            shortS := s
-
-    // 2) Live step of the active setups
-    if not na(longS)
-        int rl = processSetup(longS)
-        if rl == 1 and longS.id != lastSigId
-            lastSigId := longS.id
-            Sig sgL = toSig(longS)
-            signalsNow.push(sgL)
-            bd.last := sgL
-            alertSignal(longS)
-        if longS.stage == 3 or longS.stage == -1
-            setupHist.push(longS)
-            longS := na
-    if not na(shortS)
-        int rs = processSetup(shortS)
-        if rs == 1 and shortS.id != lastSigId
-            lastSigId := shortS.id
-            Sig sgL = toSig(shortS)
-            signalsNow.push(sgL)
-            bd.last := sgL
-            alertSignal(shortS)
-        if shortS.stage == 3 or shortS.stage == -1
-            setupHist.push(shortS)
-            shortS := na
-    while setupHist.size() > 100
-        setupHist.shift()
 
 
 // ═══════════════════════════════ V2 ENTRY ENGINE ══════════════════════════
@@ -3773,39 +2915,20 @@ v2Ctx(int d) =>
     V2Ctx.new(h5State = h5.state, trendTag = trendTag(d, biasLbl), alignCode = alCode, vwap = vwapV, regime = regime, cvdAgree = (cumD - cumD[5]) * d > 0, newsMacro = nmScore, newsOk = nmOk)
 
 sigReason(Sig sg, Rev r, string zones, Orb ob) =>
-    string tx = ""
-    if sg.model == 4
-        string nm = sg.dir == 1 ? "ORH" : "ORL"
-        tx := "✓ opening range " + px(orL) + "–" + px(orH) + " (09:30–09:45 New York = " + fmtM(orT) + "–" + fmtM(orT + 900000) + " " + myPlace + ")\n" + (sg.tag == "RETEST" ? "✓ " + nm + " broken, then retested and held: " + (sg.dir == 1 ? "bullish" : "bearish") + " close back away from " + nm : "✓ " + nm + " breakout accepted: " + str.tostring(ob.nAcc) + " close(s) beyond " + nm + (ob.nAcc == 1 ? " on a strong breakout bar (early entry)" : "")) + "\n✓ entry within " + fmtN(orbMaxExt) + "×ATR of " + nm + " (not chasing)\n· daily bias " + str.tostring(dailyB, "0") + " " + dailyLabel(dailyB) + " · price action decides; news only adds or removes points"
-    else if sg.model == 1
-        tx := "✓ " + r.gradeTxt + "\n✓ early reversal bar " + str.tostring(sg.bar - r.armBar) + " bar(s) after the reclaim\n· MSS not confirmed yet" + (na(r.mssLevel) ? "" : " (level " + px(r.mssLevel) + ")") + ": more risk"
-    else if sg.model == 2
-        tx := "✓ " + r.gradeTxt + "\n✓ MSS: close beyond " + px(r.mssLevel) + ", " + str.tostring(r.mssBar - r.sw.extremeBar) + " bars after the sweep\n" + (sg.bar == r.mssBar ? "✓ entry at the MSS close (body ≥ " + fmtN(momBody) + "×ATR)" : "✓ retest of the " + r.zoneName + " " + px(r.zoneBot) + "–" + px(r.zoneTop) + " with a " + (sg.dir == 1 ? "bullish" : "bearish") + " close")
-    else
-        tx := "✓ trend: 5M structure " + (sg.dir == 1 ? "bullish" : "bearish") + ", HTF not opposite, close " + (sg.dir == 1 ? "above" : "below") + " VWAP\n✓ pullback into " + zones + "\n✓ resumption: close beyond the previous bar's " + (sg.dir == 1 ? "high" : "low")
+    string nm = sg.dir == 1 ? "ORH" : "ORL"
+    string tx = sg.model == 4 ? "✓ opening range " + px(orL) + "–" + px(orH) + " (09:30–09:45 New York = " + fmtM(orT) + "–" + fmtM(orT + 900000) + " " + myPlace + ")\n" + (sg.tag == "RETEST" ? "✓ " + nm + " broken, then retested and held: " + (sg.dir == 1 ? "bullish" : "bearish") + " close back away from " + nm : "✓ " + nm + " breakout accepted: " + str.tostring(ob.nAcc) + " close(s) beyond " + nm + (ob.nAcc == 1 ? " on a strong breakout bar (early entry)" : "")) + "\n✓ entry within " + fmtN(orbMaxExt) + "×ATR of " + nm + " (not chasing)\n· daily bias " + str.tostring(dailyB, "0") + " " + dailyLabel(dailyB) + " · price action decides; news only adds or removes points" : sg.model == 1 ? "✓ " + r.gradeTxt + "\n✓ early reversal bar " + str.tostring(sg.bar - r.armBar) + " bar(s) after the reclaim\n· MSS not confirmed yet" + (na(r.mssLevel) ? "" : " (level " + px(r.mssLevel) + ")") + ": more risk" : sg.model == 2 ? "✓ " + r.gradeTxt + "\n✓ MSS: close beyond " + px(r.mssLevel) + ", " + str.tostring(r.mssBar - r.sw.extremeBar) + " bars after the sweep\n" + (sg.bar == r.mssBar ? "✓ entry at the MSS close (body ≥ " + fmtN(momBody) + "×ATR)" : "✓ retest of the " + r.zoneName + " " + px(r.zoneBot) + "–" + px(r.zoneTop) + " with a " + (sg.dir == 1 ? "bullish" : "bearish") + " close") : "✓ trend: 5M structure " + (sg.dir == 1 ? "bullish" : "bearish") + ", HTF not opposite, close " + (sg.dir == 1 ? "above" : "below") + " VWAP\n✓ pullback into " + zones + "\n✓ resumption: close beyond the previous bar's " + (sg.dir == 1 ? "high" : "low")
     tx + "\n✓ stop " + sg.stopNote + "\n✓ room: TP1 " + fmtN(sg.rr1) + "R (" + sg.tp1Name + "), TP2 " + fmtN(sg.rr2) + "R (" + sg.tp2Name + ")"
 
-tradeOpen() =>
-    bool o = false
-    if not na(bd.last)
-        o := bd.last.status == 0 or bd.last.status == 1
-    o
+tradeOpen() => not na(bd.last) and (bd.last.status == 0 or bd.last.status == 1)
 
 // Builds, scores and (when publish) publishes one v2 signal. Skips go to the board with their reason.
 trySig(int model, int dir, string id, float anchor, float altAnchor, string anchorName, Rev r, string zones, bool publish, Orb ob, string tag) =>
     Sig res = na
-    string   why = ""
-    if not inSigSess
-        why := "outside signal hours"
-    else if newsLock != ""
-        why := "news lockout: " + newsLock + " (wait for price to confirm after the release)"
-    else if oneAtATime and tradeOpen()
-        why := "a trade is still open (" + bd.last.id + ")"
-    else
+    string   why = not inSigSess ? "outside signal hours" : newsLock != "" ? "news lockout: " + newsLock + " (wait for price to confirm after the release)" : oneAtATime and tradeOpen() ? "a trade is still open (" + bd.last.id + ")" : ""
+    if why == ""
         [sg, w] = v2Entry(model, dir, id, close, anchor, altAnchor, anchorName, atrPrev, sA, dir == 1 ? highPools : lowPools, v2P, bar_index, time)
-        if na(sg)
-            why := w
-        else
+        why := w
+        if not na(sg)
             float tb = sA > 0 ? math.abs(close - open) / sA : 0.0
             sg.tag := model == 4 ? tag : model <= 2 and not na(r) and str.contains(r.sw.pools, "OR ") ? "ORFB" : ""
             int    sc  = 0
@@ -3824,19 +2947,16 @@ trySig(int model, int dir, string id, float anchor, float altAnchor, string anch
             sg.scoreTxt := stx
             sg.trendTag := trendTag(dir, biasLbl)
             sg.reason   := sigReason(sg, r, zones, ob)
-            if g < minGrade
-                why := "score " + str.tostring(sc) + " = " + (g == 0 ? "below grade B" : "grade " + gradeText(g)) + " (minimum " + minGradeIn + ")"
-            else
-                res := sg
-    if publish
-        if na(res)
-            bd.skip  := (dir == 1 ? "LONG " : "SHORT ") + modelText(model) + " skipped: " + why
-            bd.skipT := time
-        else
-            bd.last := res
-            signalsNow.push(res)
-            drawSig(res)
-            alertSig(res)
+            why := g < minGrade ? "score " + str.tostring(sc) + " = " + (g == 0 ? "below grade B" : "grade " + gradeText(g)) + " (minimum " + minGradeIn + ")" : ""
+            res := g >= minGrade ? sg : res
+    if publish and na(res)
+        bd.skip  := (dir == 1 ? "LONG " : "SHORT ") + modelText(model) + " skipped: " + why
+        bd.skipT := time
+    if publish and not na(res)
+        bd.last := res
+        signalsNow.push(res)
+        drawSig(res)
+        alertSig(res)
     [res, why]
 
 revZone(Rev r) =>
@@ -3873,8 +2993,7 @@ if v2 and execTf and barstate.isconfirmed and liqReady
             int back = bar_index - e.extremeBar
             if back >= 1
                 for i = back to 1
-                    if r.state == 1 or r.state == 2
-                        revStep(r, barAt2(i), v2P, false)
+                    revStep(r, barAt2(i), v2P, false)   // does nothing once the setup has ended
             Rev old = e.dir == 1 ? longR : shortR
             if not na(old) and old.state == 2
                 bd.skip  := (e.dir == 1 ? "LONG" : "SHORT") + " sweep " + e.pools + " not used: the earlier setup already has an MSS and is waiting for its retest"
@@ -3884,10 +3003,8 @@ if v2 and execTf and barstate.isconfirmed and liqReady
                     old.state  := -1
                     old.reason := "Replaced by a newer sweep (" + e.pools + ")"
                     revZone(old)
-                if e.dir == 1
-                    longR := r
-                else
-                    shortR := r
+                longR  := e.dir == 1 ? r : longR
+                shortR := e.dir == -1 ? r : shortR
         else
             bd.skip  := (e.dir == 1 ? "LONG" : "SHORT") + " not traded: " + gt
             bd.skipT := time
@@ -3903,23 +3020,18 @@ if v2 and execTf and barstate.isconfirmed and liqReady
                 if want
                     [sg, why] = trySig(ev, d, (d == 1 ? "LONG-" : "SHORT-") + (ev == 1 ? "E-" : "C-") + r.id, r.sw.extreme, ev == 2 ? r.altStop : na, "sweep extreme", r, "", true, na, "")
                     got := sg
-                if not na(got)
-                    r.state   := 3
-                    r.doneBar := bar_index
-                    r.reason  := "Signalled: " + got.id
-                else if ev == 1
-                    r.earlyDone := true
-                else if bar_index == r.mssBar
-                    r.mssMom := false   // wait for a retest instead
+                bool gotIt = not na(got)
+                r.state     := gotIt ? 3 : r.state
+                r.doneBar   := gotIt ? bar_index : r.doneBar
+                r.reason    := gotIt ? "Signalled: " + got.id : r.reason
+                r.earlyDone := r.earlyDone or (not gotIt and ev == 1)
+                r.mssMom    := not gotIt and ev == 2 and bar_index == r.mssBar ? false : r.mssMom   // no momentum entry: wait for a retest instead
             revZone(r)
-            if r.state == 3 or r.state == -1
-                if r.state == -1
-                    bd.skip  := (d == 1 ? "LONG" : "SHORT") + " setup ended: " + r.reason
-                    bd.skipT := time
-                if d == 1
-                    longR := na
-                else
-                    shortR := na
+            bool ended = r.state == -1
+            bd.skip  := ended ? (d == 1 ? "LONG" : "SHORT") + " setup ended: " + r.reason : bd.skip
+            bd.skipT := ended ? time : bd.skipT
+            longR  := d == 1 and (ended or r.state == 3) ? na : longR
+            shortR := d == -1 and (ended or r.state == 3) ? na : shortR
 
     // 3) CONTINUATION
     for d in array.from(1, -1)
@@ -4017,22 +3129,8 @@ if barstate.islast
                 poolLabels.push(label.new(time, p.level, nm + " " + str.tostring(p.level, format.mintick), xloc = xloc.bar_time, style = label.style_label_left, color = color(na), textcolor = color.new(col, 10), size = size.small, tooltip = nm + "\nFormed " + fmtT(p.originTime) + "\nUnswept " + (side == 1 ? "buy-side" : "sell-side") + " liquidity"))
 
 // ═══════════════════════════════ EXIT-TEST TOOLS ══════════════════════════
-logUpdate(HtfState h, string name) =>
-    string ny  = str.format_time(h.openTime, "EEE MM-dd HH:mm", "America/New_York") + " → " + str.format_time(h.closeTime, "HH:mm", "America/New_York") + " NY"
-    string ct  = str.format_time(h.openTime, "HH:mm", "America/Chicago") + " → " + str.format_time(h.closeTime, "HH:mm", "America/Chicago") + " CT"
-    string use = str.format_time(time, "EEE MM-dd HH:mm", "America/New_York") + " NY"
-    string ok  = time >= h.closeTime ? "OK" : "LOOKAHEAD!"
-    log.info("[{0}] closed bar {1} ({2}) | first used on the chart bar opening {3} [{4}] | b={5} s={6} t={7} S={8} BOS={9}", name, ny, ct, use, ok, fmtS(h.bias), fmtS(h.sScore), fmtS(h.tScore), str.tostring(h.state), str.tostring(h.bosEvt))
-
-if logUpdates and barstate.isconfirmed
-    if new4
-        logUpdate(h4, "4H")
-    if new1
-        logUpdate(h1, "1H")
-    if new30
-        logUpdate(h30, "30M")
-    if laHit(tc4) + laHit(tc1) + laHit(tc30) + laHit(tc5) + laHit(pdc) + laHit(pwc) > 0
-        log.error("Lookahead violation on the chart bar at " + str.format_time(time, "yyyy-MM-dd HH:mm", "America/New_York") + " NY")
+if logUpdates and barstate.isconfirmed and laHit(tc4) + laHit(tc1) + laHit(tc30) + laHit(tc5) + laHit(pdc) + laHit(pwc) > 0
+    log.error("Lookahead violation on the chart bar at " + str.format_time(time, "yyyy-MM-dd HH:mm", "America/New_York") + " NY")
 
 if bndTf != "Off" and barstate.isconfirmed
     hb = bndTf == "4H" ? h4 : bndTf == "1H" ? h1 : h30
@@ -4065,12 +3163,7 @@ plot(showVwap ? vwapV : na, "VWAP", color = color.new(#ffb300, 15), linewidth = 
 
 // ═══════════════════════════════ BOARD ════════════════════════════════════
 // Simple: only what an entry needs. Detailed adds HTF numbers, estimated flow and self-checks.
-tablePos = switch tablePosIn
-    "Top left"     => position.top_left
-    "Bottom right" => position.bottom_right
-    "Bottom left"  => position.bottom_left
-    "Middle right" => position.middle_right
-    => position.top_right
+string tablePos = tablePosIn == "Top left" ? position.top_left : tablePosIn == "Bottom right" ? position.bottom_right : tablePosIn == "Bottom left" ? position.bottom_left : tablePosIn == "Middle right" ? position.middle_right : position.top_right
 
 bool detailed = boardMode == "Detailed"
 int  bRows    = viewMode ? 10 : detailed ? 17 : 13
@@ -4086,8 +3179,8 @@ row(int r, string name, string txt, color tc = color.white, string tip = "") =>
 dist(float lv) => (lv - close >= 0 ? "+" : "") + str.tostring(lv - close, "0.00")
 poolTxt(Pool q) => poolName(q.kind, q.side, q.count) + " " + px(q.level) + " (" + dist(q.level) + ")"
 nearTxt(array<Pool> pools, bool swings) =>
-    array<Pool> np = nearest(pools, close, 1, swings)
-    np.size() > 0 ? poolTxt(np.get(0)) : "none"
+    array<Pool> nq = nearest(pools, close, 1, swings)
+    nq.size() > 0 ? poolTxt(nq.get(0)) : "none"
 
 tfShort(string name, bool ok, HtfState h, int cls) => name + " " + (ok ? (na(h.bias) ? "…" : fmtS(h.bias) + " " + arrowOf(cls)) : "n/a")
 
@@ -4097,7 +3190,7 @@ naLevels() =>
         a.push("PWH/PWL")
     if not okD
         a.push("PDH/PDL")
-    if v2 and not exON
+    if not exON
         a.push("ONH/ONL")
     if not exAsia
         a.push("Asia")
@@ -4114,64 +3207,29 @@ string viewNote    = "VIEW ONLY on " + tfLabel + ": bias + levels. No setups, si
 string biasHead    = na(B) ? (nTf == 0 ? "HTF bias n/a above 4H" : "bias warming up") : biasLabelText(biasLbl) + " (" + alignmentText(alCode, alDir) + ")"
 string tfBasis     = nTf == 3 ? "" : " · over " + str.tostring(nTf) + " of 3 HTFs"
 
-lastSetup(int stage) =>
-    Setup res = na
-    if setupHist.size() > 0
-        for i = setupHist.size() - 1 to 0
-            Setup s = setupHist.get(i)
-            if s.stage == stage
-                res := s
-                break
-    res
 
-setupLine(Setup s) =>
-    string t = "waiting for a valid sweep"
-    if not na(s)
-        if s.stage == 1
-            t := "sweep " + s.sw.pools + " ✓ → needs MSS (" + str.tostring(math.max(0, mssWindow - (bar_index - s.sweepBar))) + " bars left)"
-        else if s.stage == 2
-            t := "FVG " + px(s.fvgBot) + "–" + px(s.fvgTop) + " armed · " + str.tostring(math.max(0, fvgExpiry - (bar_index - s.fvgBar))) + " bars left" + (na(s.touchBar) ? "" : " · retesting") + (s.lastCheck == "" ? "" : " · flow check ✗")
-    t
 
 // One side's readiness: what exists, and exactly what is still missing for each entry type.
 readyText(int d) =>
-    float lastH = barstate.isconfirmed ? high : high[1]
-    float lastL = barstate.isconfirmed ? low : low[1]
-    string a = ""
-    if v2
-        Rev  r = d == 1 ? longR : shortR
-        Cont c = d == 1 ? longC : shortC
-        if not na(r)
-            a := "Sweep ✓ " + r.sw.pools + " (" + (r.grade == 2 ? "strong" : "acceptable") + ")\n" + revWhy(r, lastH, lastL, bar_index, v2P)
-        else
-            a := "No sweep yet · nearest " + (d == 1 ? "low: " : "high: ") + nearTxt(d == 1 ? lowPools : highPools, true)
-        a := a + "\n" + contWhy(c, d == 1 ? biasOkL : biasOkS, biasWhy(d), lastH, lastL, d == 1 ? pbDepthL : pbDepthS, sA, bar_index, v2P)
-        if useOrb
-            a := a + "\n" + orbWhy(d == 1 ? orbL : orbS, orbLvl(d), orbBuf, orbTol, orbCloses, inOrbWin, barstate.isconfirmed ? close : close[1], orbExpiry, bar_index)
-        if newsLock != ""
-            a := a + "\n⚠ news lockout: " + newsLock
-        if oneAtATime and tradeOpen()
-            a := a + "\n(a trade is open: new signals wait)"
-    else
-        a := "v1: " + setupLine(d == 1 ? longS : shortS)
+    float     lastH = barstate.isconfirmed ? high : high[1]
+    float     lastL = barstate.isconfirmed ? low : low[1]
+    Rev  r     = d == 1 ? longR : shortR
+    Cont c     = d == 1 ? longC : shortC
+    string a = not na(r) ? "Sweep ✓ " + r.sw.pools + " (" + (r.grade == 2 ? "strong" : "acceptable") + ")\n" + revWhy(r, lastH, lastL, bar_index, v2P) : "No sweep yet · nearest " + (d == 1 ? "low: " : "high: ") + nearTxt(d == 1 ? lowPools : highPools, true)
+    a := a + "\n" + contWhy(c, d == 1 ? biasOkL : biasOkS, biasWhy(d), lastH, lastL, d == 1 ? pbDepthL : pbDepthS, sA, bar_index, v2P)
+    a := a + (useOrb ? "\n" + orbWhy(d == 1 ? orbL : orbS, orbLvl(d), orbBuf, orbTol, orbCloses, inOrbWin, barstate.isconfirmed ? close : close[1], orbExpiry, bar_index) : "")
+    a := a + (newsLock != "" ? "\n⚠ news lockout: " + newsLock : "") + (oneAtATime and tradeOpen() ? "\n(a trade is open: new signals wait)" : "")
     a
 
 isReady(int d) =>
-    bool rdy = false
-    if v2
-        Rev  r = d == 1 ? longR : shortR
-        Cont c = d == 1 ? longC : shortC
-        Orb  o = d == 1 ? orbL : orbS
-        rdy := (not na(r) and (r.state == 2 or not r.earlyDone)) or ((d == 1 ? biasOkL : biasOkS) and not na(c.touchBar)) or (useOrb and (o.state == 1 or o.state == 2))
-    rdy
+    Rev  r = d == 1 ? longR : shortR
+    Cont c = d == 1 ? longC : shortC
+    Orb  o = d == 1 ? orbL : orbS
+    (not na(r) and (r.state == 2 or not r.earlyDone)) or ((d == 1 ? biasOkL : biasOkS) and not na(c.touchBar)) or (useOrb and (o.state == 1 or o.state == 2))
 
 readyTip(int d) =>
-    string t = "● = an entry can trigger on the next bar close · ○ = still building"
-    if v2
-        Rev r = d == 1 ? longR : shortR
-        if not na(r)
-            t := r.gradeTxt + "\n\n" + t
-    t
+    Rev r = d == 1 ? longR : shortR
+    (na(r) ? "" : r.gradeTxt + "\n\n") + "● = an entry can trigger on the next bar close · ○ = still building"
 
 // Board sections (all times in my clock; sessions in New York time).
 timeRow() =>

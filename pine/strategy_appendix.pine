@@ -5,11 +5,12 @@
 //  targets from the setup. Costs: commission and slippage are set in the
 //  strategy() properties (Settings → Properties).
 //  Results are reported in R and split by entry model (EARLY / CONFIRMED /
-//  CONTINUATION / ORB, or LEGACY), OR false breakouts, grade, trend tag,
+//  CONTINUATION / ORB), OR false breakouts, grade, trend tag,
 //  long / short and sample half. News codes cover only the day they were made
-//  for, so past days are tested WITHOUT news (the macro tape is historical). Switch
-//  Entries (v2) → Engine to "Legacy (v1)" to compare old vs new on the
-//  same chart and costs.
+//  for, so past days are tested WITHOUT news (the macro tape is historical).
+//  Old vs new: the v1 engine is no longer inside this script (TradingView's
+//  550-scope limit). Run the archived v1 strategy file on the same chart and
+//  costs, and compare the two reports.
 //  A small sample is NOT evidence of an edge.
 // ═══════════════════════════════════════════════════════════════════════════
 string G_BT = "Backtest"
@@ -110,7 +111,7 @@ if curId != "" and strategy.position_size == 0 and strategy.closedtrades > ctAtE
 
 // 4) Stats table: R-multiples by trend tag and by sample half
 statRow(int mode) =>
-    // mode: 0 all · 1 EARLY · 2 CONFIRMED · 3 CONTINUATION · 4 LEGACY · 5 A+ · 6 A · 7 B
+    // mode: 0 all · 1 EARLY · 2 CONFIRMED · 3 CONTINUATION · 5 A+ · 6 A · 7 B
     //       8 with-trend · 9 neutral · 10 countertrend · 11 first half · 12 second half
     //       13 ORB · 14 OR false break · 15 longs · 16 shorts
     int   n = 0
@@ -126,7 +127,7 @@ statRow(int mode) =>
             int  gr = tGrd.get(i)
             int  dr = tDir.get(i)
             bool fb = tOrfb.get(i)
-            bool use = (mode == 13 and tm == 4) or (mode == 14 and fb) or (mode == 15 and dr == 1) or (mode == 16 and dr == -1) or mode == 0 or (mode >= 1 and mode <= 3 and tm == mode) or (mode == 4 and tm == 0) or (mode == 5 and gr == 3) or (mode == 6 and gr == 2) or (mode == 7 and gr == 1) or (mode == 8 and tg == 1) or (mode == 9 and tg == 0) or (mode == 10 and tg == -1) or (mode == 11 and tt < midT) or (mode == 12 and tt >= midT)
+            bool use = (mode == 13 and tm == 4) or (mode == 14 and fb) or (mode == 15 and dr == 1) or (mode == 16 and dr == -1) or mode == 0 or (mode >= 1 and mode <= 3 and tm == mode) or (mode == 5 and gr == 3) or (mode == 6 and gr == 2) or (mode == 7 and gr == 1) or (mode == 8 and tg == 1) or (mode == 9 and tg == 0) or (mode == 10 and tg == -1) or (mode == 11 and tt < midT) or (mode == 12 and tt >= midT)
             if use
                 float r = tR.get(i)
                 n   += 1
@@ -174,7 +175,7 @@ if barstate.isfirst
     table.merge_cells(ST, 0, 20, 5, 20)
 
 if barstate.islast
-    stCell(0, 0, "BACKTEST (R after costs) · " + (v2 ? "v3" : "LEGACY v1") + " · " + mdlOnly + " · " + tagOnly + " · " + sample, color.white, color.new(#2962ff, 60))
+    stCell(0, 0, "BACKTEST (R after costs) · v3 · " + mdlOnly + " · " + tagOnly + " · " + sample, color.white, color.new(#2962ff, 60))
     color hc = color.new(color.white, 45)
     stCell(0, 1, "Group", hc)
     stCell(1, 1, "Trades", hc)
@@ -183,11 +184,11 @@ if barstate.islast
     stCell(4, 1, "PF", hc)
     stCell(5, 1, "Total", hc)
     fillStat(2, "All", 0)
-    fillStat(3, v2 ? "EARLY" : "LEGACY", v2 ? 1 : 4)
-    fillStat(4, v2 ? "CONFIRMED" : "—", v2 ? 2 : 99)
-    fillStat(5, v2 ? "CONTINUATION" : "—", v2 ? 3 : 99)
-    fillStat(6, v2 ? "ORB" : "—", v2 ? 13 : 99)
-    fillStat(7, v2 ? "OR false break" : "—", v2 ? 14 : 99)
+    fillStat(3, "EARLY", 1)
+    fillStat(4, "CONFIRMED", 2)
+    fillStat(5, "CONTINUATION", 3)
+    fillStat(6, "ORB", 13)
+    fillStat(7, "OR false break", 14)
     fillStat(8, "Grade A+", 5)
     fillStat(9, "Grade A", 6)
     fillStat(10, "Grade B", 7)
