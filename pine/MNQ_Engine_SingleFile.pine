@@ -1951,12 +1951,15 @@ string G_ENG = "Entries (v2)"
 bool   useEarly   = input.bool(true, "EARLY", group = G_ENG, inline = "mdl")
 bool   useConf    = input.bool(true, "CONFIRMED", group = G_ENG, inline = "mdl")
 bool   useCont    = input.bool(true, "CONTINUATION", group = G_ENG, inline = "mdl")
-string minGradeIn = input.string("B", "Show signals graded at least", options = ["B", "A", "A+"], group = G_ENG, tooltip = "B = early or developing setup with more risk. A = good tradable setup. A+ = strongest confluence. Grades come from a weighted score (priors, not a win probability).")
+string minGradeIn = input.string("A", "Show signals graded at least", options = ["B", "A", "A+"], group = G_ENG, tooltip = "B = early or developing setup with more risk. A = good tradable setup. A+ = strongest confluence. Grades come from a weighted score (priors, not a win probability).")
 bool   sessFilter = input.bool(true, "Signal only inside these hours", group = G_ENG, inline = "ss")
 string sigSess    = input.session("0930-1600", "", group = G_ENG, inline = "ss", tooltip = "New York time. Setups still build outside the window; only the signal is held back.")
 bool   oneAtATime = input.bool(true, "One trade at a time", group = G_ENG, tooltip = "No new signal while the last one is still open. When it counts as closed is set just below.")
 string freeAfter  = input.string("TP1 or stop (fast)", "Ready for the next entry after", options = ["TP1 or stop (fast)", "TP2, stop or break-even (whole trade)"], group = G_ENG, tooltip = "Fast: as soon as TP1 or the stop is hit, the trade is done for the engine. Its lines stop on the chart and the next setup can signal at once. Any runner you keep is yours to manage, with its stop at entry. Whole trade: the engine waits until TP2, the stop or the break-even stop.")
 bool   fastFree   = freeAfter == "TP1 or stop (fast)"
+bool   contTrend  = input.bool(true, "CONTINUATION only in a trending market", group = G_ENG, tooltip = "The 1M market state (efficiency ratio) must be trending in the trade's direction. In a range, a pullback is usually just the range, not a pause in a trend.")
+int    stopCool   = input.int(20, "After a stop: no new signal in the same direction for N bars", minval = 0, maxval = 240, group = G_ENG, tooltip = "Stops the same idea being re-entered right after it failed. 0 = off.")
+int    maxLossRow = input.int(2, "Stop signalling for the day after N stops in a row", minval = 0, maxval = 10, group = G_ENG, tooltip = "Counted per New York day; a TP1 or TP2 resets the count. 0 = off.")
 string entryStyle = input.string("Balanced", "Entry style", options = ["Balanced", "Active (more entries)"], group = G_ENG, tooltip = "Active scales these down to 65%: the EARLY bar body, the MSS momentum body, the continuation pullback depth and resumption body, and the room needed to the nearest opposing pool (1.5R becomes about 1R). The EARLY window gets 2 more bars. More signals, smaller moves, more noise: compare both in the strategy.")
 int    maxTradeBars = input.int(60, "Open signal times out after N bars", minval = 5, maxval = 500, group = G_ENG)
 
@@ -2863,6 +2866,13 @@ type Board
     int      skipT
     string   live  = ""
 var Board bd = Board.new()
+var int    lastStopBar = na   // last stop-out (for the same-direction pause)
+var int    lastStopDir = 0
+var int    lossRow     = 0    // stops in a row this New York day
+if barDay != barDay[1]
+    lossRow := 0
+// Why a new signal in direction d is paused after losses ("" when it is not).
+lossBlock(int d) => maxLossRow > 0 and lossRow >= maxLossRow ? str.tostring(lossRow) + " stops in a row today: no more signals until the next New York day" : stopCool > 0 and not na(lastStopBar) and d == lastStopDir and bar_index - lastStopBar <= stopCool ? "stopped out " + str.tostring(bar_index - lastStopBar) + " bar(s) ago in this direction: pause of " + str.tostring(stopCool) + " bars" : ""
 var array<string> skipLog = array.new<string>()   // last skipped / ended setups (board tooltip)
 // Records why a setup did not become a signal: board row, log, and a small ✗ on the chart (tap it for the reason).
 noteSkip(string txt, int d) =>
@@ -2918,8 +2928,8 @@ float sA       = nz(sAtr, atrPrev)
 // clearly through VWAP (the trigger itself must close on the VWAP side).
 bool  vwSideL  = not na(vwapV) and close > vwapV - 0.5 * sA
 bool  vwSideS  = not na(vwapV) and close < vwapV + 0.5 * sA
-bool  biasOkL  = h5.state == 1 and biasLbl >= 0 and vwSideL
-bool  biasOkS  = h5.state == -1 and biasLbl <= 0 and vwSideS
+bool  biasOkL  = h5.state == 1 and biasLbl >= 0 and vwSideL and (not contTrend or regime == 1)
+bool  biasOkS  = h5.state == -1 and biasLbl <= 0 and vwSideS and (not contTrend or regime == -1)
 bool  touchVwL = not na(vwapV) and low <= vwapV + vwTolAtr * sA
 bool  touchVwS = not na(vwapV) and high >= vwapV - vwTolAtr * sA
 bool  touchFvgL = not na(bullTop[1]) and low <= bullTop[1]
@@ -2932,6 +2942,8 @@ biasWhy(int d) =>
     string s = a
     s := b == "" ? s : s == "" ? b : s + ", " + b
     s := c == "" ? s : s == "" ? c : s + ", " + c
+    string e = not contTrend or regime == d ? "" : "1M market " + (regime == 0 ? "ranging" : "trending the other way")
+    s := e == "" ? s : s == "" ? e : s + ", " + e
     s == "" ? "—" : s
 
 barAt2(int i) =>
@@ -2949,7 +2961,7 @@ sigReason(Sig sg, Rev r, string zones, Orb ob) =>
 // Builds, scores and (when publish) publishes one v2 signal. Skips go to the board with their reason.
 trySig(int model, int dir, string id, float anchor, float altAnchor, string anchorName, Rev r, string zones, bool publish, Orb ob, string tag) =>
     Sig res = na
-    string   why = not inSigSess ? "outside signal hours" : newsLock != "" ? "news lockout: " + newsLock + " (wait for price to confirm after the release)" : oneAtATime and tradeOpen() ? "a trade is still open (" + bd.last.id + ")" : ""
+    string   why = not inSigSess ? "outside signal hours" : newsLock != "" ? "news lockout: " + newsLock + " (wait for price to confirm after the release)" : oneAtATime and tradeOpen() ? "a trade is still open (" + bd.last.id + ")" : lossBlock(dir)
     if why == ""
         [sg, w] = v2Entry(model, dir, id, close, anchor, altAnchor, anchorName, atrPrev, sA, dir == 1 ? highPools : lowPools, v2P, bar_index, time)
         why := w
@@ -3009,6 +3021,10 @@ if execTf and barstate.isconfirmed
             for ln in sigLines
                 ln.set_x2(bar_index)
             sigLines.clear()
+            int stE = bd.last.status
+            lastStopBar := stE == -1 ? bar_index : lastStopBar
+            lastStopDir := stE == -1 ? bd.last.dir : lastStopDir
+            lossRow     := stE == -1 ? lossRow + 1 : stE == 1 or stE == 2 ? 0 : lossRow
             if showSignals
                 int  st  = bd.last.status
                 bool win = st == 1 or st == 2
@@ -3289,7 +3305,7 @@ readyText(int d) =>
     string a = not na(r) ? "Sweep ✓ " + r.sw.pools + " (" + (r.grade == 2 ? "strong" : "acceptable") + ")\n" + revWhy(r, lastH, lastL, bar_index, v2P) : "No sweep yet · nearest " + (d == 1 ? "low: " : "high: ") + nearTxt(d == 1 ? lowPools : highPools, true)
     a := a + "\n" + contWhy(c, d == 1 ? biasOkL : biasOkS, biasWhy(d), lastH, lastL, d == 1 ? pbDepthL : pbDepthS, sA, bar_index, v2P)
     a := a + (useOrb ? "\n" + orbWhy(d == 1 ? orbL : orbS, orbLvl(d), orbBuf, orbTol, orbCloses, inOrbWin, barstate.isconfirmed ? close : close[1], orbExpiry, bar_index) : "")
-    a := a + (newsLock != "" ? "\n⚠ news lockout: " + newsLock : "") + (oneAtATime and tradeOpen() ? "\n(a trade is open: new signals wait)" : "")
+    a := a + (newsLock != "" ? "\n⚠ news lockout: " + newsLock : "") + (oneAtATime and tradeOpen() ? "\n(a trade is open: new signals wait)" : "") + (lossBlock(d) == "" ? "" : "\n⏸ " + lossBlock(d))
     a
 
 isReady(int d) =>
