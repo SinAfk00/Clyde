@@ -2980,6 +2980,35 @@ if execTf and barstate.isconfirmed
     if not na(bd.last)
         sigTrack(bd.last, high, low, bar_index, maxTradeBars)
 
+// Every entry request of this bar goes through ONE trySig call (the loop below). TradingView counts
+// a function's whole body at each place it is called, and a script must stay under its token limit.
+type Req
+    int       model
+    int       dir
+    string    id
+    float     anchor
+    float     altAnchor
+    string    anchorName = ""
+    Rev  r
+    string    zones      = ""
+    bool      publish    = false
+    Orb  ob
+    string    tag        = ""
+    Cont c
+array<Req> reqs = array.new<Req>()
+
+reqRev(Rev r, int d, int ev, bool pub) => Req.new(model = ev, dir = d, id = pub ? (d == 1 ? "LONG-" : "SHORT-") + (ev == 1 ? "E-" : "C-") + r.id : "forming", anchor = r.sw.extreme, altAnchor = ev == 2 ? r.altStop : na, anchorName = "sweep extreme", r = r, publish = pub)
+reqCont(Cont c, int d, bool pub) => Req.new(model = 3, dir = d, id = pub ? (d == 1 ? "LONG-T-" : "SHORT-T-") + str.format_time(time, "yyMMdd-HHmm", "America/New_York") : "forming", anchor = c.pbExt, altAnchor = na, anchorName = "pullback " + (d == 1 ? "low" : "high"), zones = c.zones, publish = pub, c = c)
+// After an EARLY / CONFIRMED trigger: signalled, or (no signal) EARLY is used up / no momentum entry, wait for a retest.
+revAfter(Rev r, int ev, Sig got) =>
+    bool gotIt = not na(got)
+    r.state     := gotIt ? 3 : r.state
+    r.doneBar   := gotIt ? bar_index : r.doneBar
+    r.reason    := gotIt ? "Signalled: " + got.id : r.reason
+    r.earlyDone := r.earlyDone or (not gotIt and ev == 1)
+    r.mssMom    := not gotIt and ev == 2 and bar_index == r.mssBar ? false : r.mssMom
+    gotIt
+
 if v2 and execTf and barstate.isconfirmed and liqReady
     // 1) Reversal setups from sweeps that resolved on this bar. Bars between the sweep
     //    extreme and now already closed: they are replayed for structure, never for entries.
@@ -3014,36 +3043,17 @@ if v2 and execTf and barstate.isconfirmed and liqReady
         Rev r = d == 1 ? longR : shortR
         if not na(r)
             int ev = revStep(r, barAt2(0), v2P, true)
-            if ev == 1 or ev == 2
-                bool want = ev == 1 ? useEarly : useConf
-                Sig got = na
-                if want
-                    [sg, why] = trySig(ev, d, (d == 1 ? "LONG-" : "SHORT-") + (ev == 1 ? "E-" : "C-") + r.id, r.sw.extreme, ev == 2 ? r.altStop : na, "sweep extreme", r, "", true, na, "")
-                    got := sg
-                bool gotIt = not na(got)
-                r.state     := gotIt ? 3 : r.state
-                r.doneBar   := gotIt ? bar_index : r.doneBar
-                r.reason    := gotIt ? "Signalled: " + got.id : r.reason
-                r.earlyDone := r.earlyDone or (not gotIt and ev == 1)
-                r.mssMom    := not gotIt and ev == 2 and bar_index == r.mssBar ? false : r.mssMom   // no momentum entry: wait for a retest instead
-            revZone(r)
-            bool ended = r.state == -1
-            bd.skip  := ended ? (d == 1 ? "LONG" : "SHORT") + " setup ended: " + r.reason : bd.skip
-            bd.skipT := ended ? time : bd.skipT
-            longR  := d == 1 and (ended or r.state == 3) ? na : longR
-            shortR := d == -1 and (ended or r.state == 3) ? na : shortR
+            if (ev == 1 and useEarly) or (ev == 2 and useConf)
+                reqs.push(reqRev(r, d, ev, true))
+            else if ev == 1 or ev == 2
+                revAfter(r, ev, na)
 
     // 3) CONTINUATION
     for d in array.from(1, -1)
         Cont c = d == 1 ? longC : shortC
         int ev = contStep(c, barAt2(0), v2P, d == 1 ? biasOkL : biasOkS, d == 1 ? touchVwL : touchVwS, d == 1 ? touchFvgL : touchFvgS, d == 1 ? tapLow : tapHigh, d == 1 ? pbDepthL : pbDepthS, vwapV, d == 1 ? h5.swingLow : h5.swingHigh, true)
         if ev == 1 and useCont
-            [sg, why] = trySig(3, d, (d == 1 ? "LONG-T-" : "SHORT-T-") + str.format_time(time, "yyMMdd-HHmm", "America/New_York"), c.pbExt, na, "pullback " + (d == 1 ? "low" : "high"), na, c.zones, true, na, "")
-            if not na(sg)
-                c.lastSigBar := bar_index
-                c.touchBar   := na
-                c.pbExt      := na
-                c.zones      := ""
+            reqs.push(reqCont(c, d, true))
 
 // 4) ORB: ORH breakout long / ORL breakdown short (acceptance or retest), one entry per side per break.
 var Orb orbL = Orb.new(dir = 1)
@@ -3055,50 +3065,68 @@ bool  inOrbWin = orToday and not na(time(timeframe.period, orbSess, "America/New
 float orbBuf   = orbBufAtr * sA
 float orbTol   = orbTolAtr * sA
 orbLvl(int d) => orToday ? (d == 1 ? orH : orL) : na
-orbTry(int d, Orb o, int ev, bool publish) =>
-    float  lvl = orbLvl(d)
-    string tg  = ev == 1 ? "ACCEPT" : "RETEST"
-    float  anc = ev == 1 ? o.baseExt : o.touchExt
-    float  alt = ev == 1 ? lvl : na
-    trySig(4, d, publish ? (d == 1 ? "LONG-ORB-" : "SHORT-ORB-") + str.format_time(time, "yyMMdd-HHmm", "America/New_York") : "forming", anc, alt, ev == 1 ? "breakout base" : "retest " + (d == 1 ? "low" : "high"), na, "", publish, o, tg)
+reqOrb(Orb o, int d, int ev, bool pub) => Req.new(model = 4, dir = d, id = pub ? (d == 1 ? "LONG-ORB-" : "SHORT-ORB-") + str.format_time(time, "yyMMdd-HHmm", "America/New_York") : "forming", anchor = ev == 1 ? o.baseExt : o.touchExt, altAnchor = ev == 1 ? orbLvl(d) : na, anchorName = ev == 1 ? "breakout base" : "retest " + (d == 1 ? "low" : "high"), publish = pub, ob = o, tag = ev == 1 ? "ACCEPT" : "RETEST")
 if v2 and execTf and barstate.isconfirmed and liqReady
     for d in array.from(1, -1)
         Orb o = d == 1 ? orbL : orbS
         int ev = orbStep(o, barAt2(0), orbLvl(d), orbBuf, orbTol, orbCloses, orbMaxExt, orbExpiry, orbAttempts, inOrbWin, rvolNow, v2P, true)
         if (ev == 1 or ev == 2) and useOrb
-            [sg, why] = orbTry(d, o, ev, true)
-            if not na(sg)
-                o.state  := 3
-                o.reason := "signalled " + sg.id
-            else if ev == 1
-                o.state := 2   // acceptance entry rejected: a retest may still qualify
+            reqs.push(reqOrb(o, d, ev, true))
 
 // Intrabar "forming" view: the same steps on COPIES of the state with the live bar.
 // Dashboard only: no marker, no alert, nothing stored. It confirms only if the bar closes that way.
-if v2 and execTf and liqReady and barstate.isrealtime and not barstate.isconfirmed
-    string lt = ""
+bool formingNow = v2 and execTf and liqReady and barstate.isrealtime and not barstate.isconfirmed
+if formingNow
     for d in array.from(1, -1)
         Rev r = d == 1 ? longR : shortR
         if not na(r)
             Rev rc = r.copy()
             int ev = revStep(rc, barAt2(0), v2P, true)
             if (ev == 1 and useEarly) or (ev == 2 and useConf)
-                [sg, why] = trySig(ev, d, "forming", r.sw.extreme, ev == 2 ? rc.altStop : na, "sweep extreme", rc, "", false, na, "")
-                lt := devAdd(lt, sg, ev, d, why)
+                reqs.push(reqRev(rc, d, ev, false))
         Cont cs = d == 1 ? longC : shortC
         Cont cc = cs.copy()
         int ev2 = contStep(cc, barAt2(0), v2P, d == 1 ? biasOkL : biasOkS, d == 1 ? touchVwL : touchVwS, d == 1 ? touchFvgL : touchFvgS, false, d == 1 ? pbDepthL : pbDepthS, vwapV, d == 1 ? h5.swingLow : h5.swingHigh, true)
         if ev2 == 1 and useCont
-            [sg2, why2] = trySig(3, d, "forming", cc.pbExt, na, "pullback", na, cc.zones, false, na, "")
-            lt := devAdd(lt, sg2, 3, d, why2)
-        if useOrb
-            Orb os = d == 1 ? orbL : orbS
-            Orb oc = os.copy()
-            int ev3 = orbStep(oc, barAt2(0), orbLvl(d), orbBuf, orbTol, orbCloses, orbMaxExt, orbExpiry, orbAttempts, inOrbWin, rvolNow, v2P, true)
-            if ev3 == 1 or ev3 == 2
-                [sg3, why3] = orbTry(d, oc, ev3, false)
-                lt := devAdd(lt, sg3, 4, d, why3)
+            reqs.push(reqCont(cc, d, false))
+        Orb os = d == 1 ? orbL : orbS
+        Orb oc = os.copy()
+        int ev3 = orbStep(oc, barAt2(0), orbLvl(d), orbBuf, orbTol, orbCloses, orbMaxExt, orbExpiry, orbAttempts, inOrbWin, rvolNow, v2P, true)
+        if (ev3 == 1 or ev3 == 2) and useOrb
+            reqs.push(reqOrb(oc, d, ev3, false))
+
+// The single trySig call: requests in order (reversals, continuation, ORB), so "one trade at a time" sees earlier ones.
+string lt = ""
+for q in reqs
+    [sg, why] = trySig(q.model, q.dir, q.id, q.anchor, q.altAnchor, q.anchorName, q.r, q.zones, q.publish, q.ob, q.tag)
+    bool got = not na(sg)
+    lt := q.publish ? lt : devAdd(lt, sg, q.model, q.dir, why)
+    if q.publish and q.model <= 2
+        revAfter(q.r, q.model, sg)
+    if q.publish and q.model == 3 and got
+        Cont qc = q.c
+        qc.lastSigBar := bar_index
+        qc.touchBar   := na
+        qc.pbExt      := na
+        qc.zones      := ""
+    if q.publish and q.model == 4
+        Orb qo = q.ob
+        qo.state  := got ? 3 : q.tag == "ACCEPT" ? 2 : qo.state   // a rejected acceptance entry may still qualify on a retest
+        qo.reason := got ? "signalled " + sg.id : qo.reason
+if formingNow
     bd.live := lt
+
+// Reversal setups that signalled or ended are cleared (after the signals of this bar).
+if v2 and execTf and barstate.isconfirmed and liqReady
+    for d in array.from(1, -1)
+        Rev r = d == 1 ? longR : shortR
+        if not na(r)
+            revZone(r)
+            bool ended = r.state == -1
+            bd.skip  := ended ? (d == 1 ? "LONG" : "SHORT") + " setup ended: " + r.reason : bd.skip
+            bd.skipT := ended ? time : bd.skipT
+            longR  := d == 1 and (ended or r.state == 3) ? na : longR
+            shortR := d == -1 and (ended or r.state == 3) ? na : shortR
 
 // Rolling flow (dashboard) and impact baseline: percentile first, then store (no lookahead). 1m only.
 if execTf and barstate.isconfirmed
@@ -3274,6 +3302,17 @@ if not na(T) and barstate.isfirst
     if viewMode
         table.merge_cells(T, 0, 9, 1, 9)
 
+// Board rows are collected first and drawn by ONE row() call site (each call site counts against TradingView's token limit).
+array<string> rowN = array.new<string>()
+array<string> rowT = array.new<string>()
+array<color>  rowC = array.new<color>()
+array<string> rowP = array.new<string>()
+addRow(string n, string t, color c, string tip) =>
+    rowN.push(n)
+    rowT.push(t)
+    rowC.push(c)
+    rowP.push(tip)
+
 if not na(T) and barstate.islast
     bool   okAll = laViol == 0 and ibViol == 0
     color  dc0   = dailyB >= 20 ? bullCol : dailyB <= -20 ? bearCol : neuCol
@@ -3283,36 +3322,42 @@ if not na(T) and barstate.islast
     color  nCol  = newsOkNow() ? color.new(color.white, 10) : color.new(color.orange, 10)
     NewsEv ev0 = evPick()
     bool   evHot = not na(ev0) and ev0.impact == "H" and ev0.t > nowT and ev0.t - nowT <= warnMin * 60000
+    string tmTxt = timeRow()
+    string nwTxt = newsRow()
+    string evTxt = eventRow()
+    string orTxt = orRow()
     if viewMode
         cell(0, 0, head + " · VIEW " + tfLabel, dc0, color.new(dc0, 80), hTip)
-        row(1, "TIME", timeRow(), color.new(color.white, 15), timeTip)
-        row(2, "NEWS", newsRow(), nCol, newsTip())
-        row(3, "EVENT", eventRow(), evHot ? color.orange : color.new(color.white, 15), evList())
-        row(4, "NY OPEN", orRow(), orCol, "ORH / ORL = high / low of 09:30–09:45 New York, from the 15-minute bar: exact on every intraday timeframe.")
-        row(5, "HTF", tfShort("4H", ok4, h4, c4) + " · " + tfShort("1H", ok1, h1, c1) + " · " + tfShort("30M", ok30, h30, c30) + tfBasis, color.new(color.white, 15))
-        row(6, "MARKET", (na(vwapV) ? "VWAP n/a" : (close >= vwapV ? "above" : "below") + " VWAP " + px(vwapV)) + " · " + (regime == 1 ? "trending ↑" : regime == -1 ? "trending ↓" : "ranging"), color.new(color.white, 15))
-        row(7, "LEVELS", liqReady ? "↑ " + nearTxt(highPools, false) + "\n↓ " + nearTxt(lowPools, false) : "warming up (waits for the first full CME day)", color.new(color.white, 15))
-        row(8, "N/A", naLevels(), neuCol, naLevelsTip)
+        addRow("TIME", tmTxt, color.new(color.white, 15), timeTip)
+        addRow("NEWS", nwTxt, nCol, newsTip())
+        addRow("EVENT", evTxt, evHot ? color.orange : color.new(color.white, 15), evList())
+        addRow("NY OPEN", orTxt, orCol, "ORH / ORL = high / low of 09:30–09:45 New York, from the 15-minute bar: exact on every intraday timeframe.")
+        addRow("HTF", tfShort("4H", ok4, h4, c4) + " · " + tfShort("1H", ok1, h1, c1) + " · " + tfShort("30M", ok30, h30, c30) + tfBasis, color.new(color.white, 15), "")
+        addRow("MARKET", (na(vwapV) ? "VWAP n/a" : (close >= vwapV ? "above" : "below") + " VWAP " + px(vwapV)) + " · " + (regime == 1 ? "trending ↑" : regime == -1 ? "trending ↓" : "ranging"), color.new(color.white, 15), "")
+        addRow("LEVELS", liqReady ? "↑ " + nearTxt(highPools, false) + "\n↓ " + nearTxt(lowPools, false) : "warming up (waits for the first full CME day)", color.new(color.white, 15), "")
+        addRow("N/A", naLevels(), neuCol, naLevelsTip)
         cell(0, 9, viewNote, color.new(color.orange, 10))
     else
         cell(0, 0, head, dc0, color.new(dc0, 80), hTip)
-        row(1, "TIME", timeRow(), color.new(color.white, 15), timeTip)
-        row(2, "NEWS", newsRow(), nCol, newsTip())
-        row(3, "EVENT", (newsLock != "" ? "⛔ LOCKOUT " + newsLock + "\n" : "") + eventRow(), evHot or newsLock != "" ? color.orange : color.new(color.white, 15), evList())
-        row(4, "NY OPEN", orRow(), orCol, "ORH / ORL = high / low of 09:30–09:45 New York, from the 15-minute bar. Fixed from 09:45 New York; never moved.")
-        row(5, "MARKET", mktRow(), color.new(color.white, 15), "VWAP " + vwapMode + " · 5M structure · market state (efficiency ratio) · RVOL vs the same minute of past sessions · CVD is ESTIMATED from bars, not real delta.")
+        addRow("TIME", tmTxt, color.new(color.white, 15), timeTip)
+        addRow("NEWS", nwTxt, nCol, newsTip())
+        addRow("EVENT", (newsLock != "" ? "⛔ LOCKOUT " + newsLock + "\n" : "") + evTxt, evHot or newsLock != "" ? color.orange : color.new(color.white, 15), evList())
+        addRow("NY OPEN", orTxt, orCol, "ORH / ORL = high / low of 09:30–09:45 New York, from the 15-minute bar. Fixed from 09:45 New York; never moved.")
+        addRow("MARKET", mktRow(), color.new(color.white, 15), "VWAP " + vwapMode + " · 5M structure · market state (efficiency ratio) · RVOL vs the same minute of past sessions · CVD is ESTIMATED from bars, not real delta.")
         for d in array.from(1, -1)
             bool rdy = isReady(d)
             color dcl = d == 1 ? bullCol : bearCol
-            row(d == 1 ? 6 : 7, (rdy ? "● " : "○ ") + (d == 1 ? "LONG" : "SHORT"), readyText(d), rdy ? dcl : color.new(color.white, 25), readyTip(d))
-        row(8, "FORMING", bd.live == "" ? "nothing forming" : bd.live + "\n(developing · intrabar · not a signal until the bar closes)", bd.live == "" ? neuCol : color.orange, "Recomputed on every tick of the live bar. No marker, no alert, nothing stored. Signals and alerts come only at the bar close.")
+            addRow((rdy ? "● " : "○ ") + (d == 1 ? "LONG" : "SHORT"), readyText(d), rdy ? dcl : color.new(color.white, 25), readyTip(d))
+        addRow("FORMING", bd.live == "" ? "nothing forming" : bd.live + "\n(developing · intrabar · not a signal until the bar closes)", bd.live == "" ? neuCol : color.orange, "Recomputed on every tick of the live bar. No marker, no alert, nothing stored. Signals and alerts come only at the bar close.")
         Sig ls = bd.last
-        row(9, "SETUP", na(ls) ? "no signal yet" : sigLabel(ls) + " · " + str.tostring(ls.score) + "/100 · " + fmtT(ls.t) + " · " + sigStatusText(ls.status), na(ls) ? neuCol : dirCol(ls.dir), na(ls) ? "" : ls.id + "\n" + planText(ls) + "\n\n" + ls.reason + "\n\n" + ls.scoreTxt)
-        row(10, "PLAN", na(ls) ? "—" : "E " + px(ls.entry) + " · SL " + px(ls.stop) + " (" + fmtN(ls.riskPts) + " pt)\nTP1 " + px(ls.tp1) + " (" + fmtN(ls.rr1) + "R) · TP2 " + px(ls.tp2) + " (" + fmtN(ls.rr2) + "R) · " + str.tostring(ls.qty) + " MNQ", na(ls) ? neuCol : color.white, "Confirmed entry = signal at a bar close. EARLY = before structure confirms (more risk). Developing = the FORMING row. Invalidated setups are listed under SKIPPED.")
-        row(11, "WHY", na(ls) ? "—" : (str.length(ls.reason) > 160 ? str.substring(ls.reason, 0, 160) + "…" : ls.reason), na(ls) ? neuCol : color.new(color.white, 20), na(ls) ? "" : ls.reason)
-        row(12, "SKIPPED", bd.skip == "" ? "—" : fmtT(bd.skipT) + " · " + bd.skip, neuCol, "The last setup that was rejected or invalidated, and exactly why.")
+        addRow("SETUP", na(ls) ? "no signal yet" : sigLabel(ls) + " · " + str.tostring(ls.score) + "/100 · " + fmtT(ls.t) + " · " + sigStatusText(ls.status), na(ls) ? neuCol : dirCol(ls.dir), na(ls) ? "" : ls.id + "\n" + planText(ls) + "\n\n" + ls.reason + "\n\n" + ls.scoreTxt)
+        addRow("PLAN", na(ls) ? "—" : "E " + px(ls.entry) + " · SL " + px(ls.stop) + " (" + fmtN(ls.riskPts) + " pt)\nTP1 " + px(ls.tp1) + " (" + fmtN(ls.rr1) + "R) · TP2 " + px(ls.tp2) + " (" + fmtN(ls.rr2) + "R) · " + str.tostring(ls.qty) + " MNQ", na(ls) ? neuCol : color.white, "Confirmed entry = signal at a bar close. EARLY = before structure confirms (more risk). Developing = the FORMING row. Invalidated setups are listed under SKIPPED.")
+        addRow("WHY", na(ls) ? "—" : (str.length(ls.reason) > 160 ? str.substring(ls.reason, 0, 160) + "…" : ls.reason), na(ls) ? neuCol : color.new(color.white, 20), na(ls) ? "" : ls.reason)
+        addRow("SKIPPED", bd.skip == "" ? "—" : fmtT(bd.skipT) + " · " + bd.skip, neuCol, "The last setup that was rejected or invalidated, and exactly why.")
         if detailed
-            row(13, "BIAS PARTS", biasParts, color.new(color.white, 15), "Points of each part of the daily bias. Weights are inputs (group 'Daily bias').")
-            row(14, "HTF", tfShort("4H", ok4, h4, c4) + " · " + tfShort("1H", ok1, h1, c1) + " · " + tfShort("30M", ok30, h30, c30) + " · B " + fmtS(B), color.new(color.white, 15), "4H " + biasTip(h4) + "\n\n1H " + biasTip(h1) + "\n\n30M " + biasTip(h30))
-            row(15, "FLOW", "est. " + flowSummary(rollF) + "\nATR " + fmtN(atrPrev) + " · session ATR " + fmtN(sA) + " · ER " + fmtN(erV) + " · RVOL " + fmtN(rvolNow), color.new(color.white, 15), "Flow is ESTIMATED from bar ranges (Tier C), not real bid/ask delta.")
-            row(16, "CHECKS", "No-lookahead " + (laViol == 0 ? "OK" : str.tostring(laViol) + " ✗") + " · intrabar " + (ibViol == 0 ? "OK" : str.tostring(ibViol) + " ✗") + " · RVOL " + str.tostring(rvolSamples) + "/" + str.tostring(rvolDays) + " sessions" + (liqReady ? "" : " · liquidity warming up") + " · score ≠ probability", okAll ? color.new(color.white, 40) : bearCol)
+            addRow("BIAS PARTS", biasParts, color.new(color.white, 15), "Points of each part of the daily bias. Weights are inputs (group 'Daily bias').")
+            addRow("HTF", tfShort("4H", ok4, h4, c4) + " · " + tfShort("1H", ok1, h1, c1) + " · " + tfShort("30M", ok30, h30, c30) + " · B " + fmtS(B), color.new(color.white, 15), "4H " + biasTip(h4) + "\n\n1H " + biasTip(h1) + "\n\n30M " + biasTip(h30))
+            addRow("FLOW", "est. " + flowSummary(rollF) + "\nATR " + fmtN(atrPrev) + " · session ATR " + fmtN(sA) + " · ER " + fmtN(erV) + " · RVOL " + fmtN(rvolNow), color.new(color.white, 15), "Flow is ESTIMATED from bar ranges (Tier C), not real bid/ask delta.")
+            addRow("CHECKS", "No-lookahead " + (laViol == 0 ? "OK" : str.tostring(laViol) + " ✗") + " · intrabar " + (ibViol == 0 ? "OK" : str.tostring(ibViol) + " ✗") + " · RVOL " + str.tostring(rvolSamples) + "/" + str.tostring(rvolDays) + " sessions" + (liqReady ? "" : " · liquidity warming up") + " · score ≠ probability", okAll ? color.new(color.white, 40) : bearCol, "")
+    for [k, nm] in rowN
+        row(k + 1, nm, rowT.get(k), rowC.get(k), rowP.get(k))
