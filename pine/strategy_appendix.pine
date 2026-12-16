@@ -5,7 +5,9 @@
 //  targets from the setup. Costs: commission and slippage are set in the
 //  strategy() properties (Settings → Properties).
 //  Results are reported in R and split by entry model (EARLY / CONFIRMED /
-//  CONTINUATION, or LEGACY), grade, trend tag and sample half. Switch
+//  CONTINUATION / ORB, or LEGACY), OR false breakouts, grade, trend tag,
+//  long / short and sample half. News codes cover only the day they were made
+//  for, so past days are tested WITHOUT news (the macro tape is historical). Switch
 //  Entries (v2) → Engine to "Legacy (v1)" to compare old vs new on the
 //  same chart and costs.
 //  A small sample is NOT evidence of an edge.
@@ -15,7 +17,7 @@ string sizeMode = input.string("Fixed contracts", "Position size", options = ["F
 int    fixedQty = input.int(2, "Fixed contracts", minval = 1, maxval = 50, group = G_BT, tooltip = "2 lets the 50/50 exit split work. Risk-based sizing uses 'Risk per trade ($)' and 'Max contracts'.")
 string exitPlan = input.string("50% TP1, 50% TP2, stop to break-even after TP1", "Exit plan", options = ["50% TP1, 50% TP2, stop to break-even after TP1", "All at TP1", "All at TP2"], group = G_BT)
 string tagOnly  = input.string("All tags", "Trade only", options = ["All tags", "With-trend only", "Neutral only", "Countertrend only"], group = G_BT, tooltip = "Run each group on its own to compare. The stats table always shows all groups.")
-string mdlOnly  = input.string("All models", "Trade only model", options = ["All models", "EARLY only", "CONFIRMED only", "CONTINUATION only"], group = G_BT, tooltip = "Each model alone shows its own result without the others taking its place (one trade at a time).")
+string mdlOnly  = input.string("All models", "Trade only model", options = ["All models", "EARLY only", "CONFIRMED only", "CONTINUATION only", "ORB only", "OR false break only"], group = G_BT, tooltip = "Each model alone shows its own result without the others taking its place (one trade at a time).")
 string sample   = input.string("All history", "Sample", options = ["All history", "First half (in-sample)", "Second half (out-of-sample)"], group = G_BT, tooltip = "Splits the loaded history at its midpoint in time. Tune on the first half, then check the second half without changing anything.")
 string statsPos = input.string("Bottom left", "Stats table position", options = ["Bottom left", "Bottom right", "Top left"], group = G_BT)
 
@@ -23,7 +25,7 @@ var int   firstT   = time
 int       midT     = firstT + int((last_bar_time - firstT) / 2)
 bool      inSample = sample == "All history" ? true : sample == "First half (in-sample)" ? time < midT : time >= midT
 
-mdlAllowed(int m) => mdlOnly == "All models" or (mdlOnly == "EARLY only" and m == 1) or (mdlOnly == "CONFIRMED only" and m == 2) or (mdlOnly == "CONTINUATION only" and m == 3) or m == 0
+mdlAllowed(int m, string tg) => mdlOnly == "All models" or (mdlOnly == "EARLY only" and m == 1) or (mdlOnly == "CONFIRMED only" and m == 2) or (mdlOnly == "CONTINUATION only" and m == 3) or (mdlOnly == "ORB only" and m == 4) or (mdlOnly == "OR false break only" and tg == "ORFB") or m == 0
 tagAllowed(int tag) => tagOnly == "All tags" or (tagOnly == "With-trend only" and tag == 1) or (tagOnly == "Neutral only" and tag == 0) or (tagOnly == "Countertrend only" and tag == -1)
 
 // Open-trade bookkeeping
@@ -32,6 +34,7 @@ var int    curDir    = 0
 var int    curTag    = 0
 var int    curModel  = 0
 var int    curGrade  = 0
+var string curTg     = ""
 var int    curT      = na
 var float  curStop   = na
 var float  curTp2    = na
@@ -46,6 +49,8 @@ var array<int>   tTag  = array.new<int>()
 var array<int>   tTime = array.new<int>()
 var array<int>   tMdl  = array.new<int>()
 var array<int>   tGrd  = array.new<int>()
+var array<int>   tDir  = array.new<int>()
+var array<bool>  tOrfb = array.new<bool>()
 var int nSess = 0
 if rthStart
     nSess += 1
@@ -57,7 +62,7 @@ for s in signalsNow
     int q = sizeMode == "Fixed contracts" ? fixedQty : s.qty
     if curId != "" or strategy.position_size != 0
         skippedBusy += 1
-    else if not inSample or not tagAllowed(s.trendTag) or not mdlAllowed(s.model) or q < 1
+    else if not inSample or not tagAllowed(s.trendTag) or not mdlAllowed(s.model, s.tag) or q < 1
         skippedFilt += 1
     else
         int q1 = exitPlan == "All at TP1" ? q : exitPlan == "All at TP2" ? 0 : int(math.floor(q / 2.0))
@@ -72,6 +77,7 @@ for s in signalsNow
         curTag    := s.trendTag
         curModel  := s.model
         curGrade  := s.grade
+        curTg     := s.tag
         curT      := time
         curStop   := s.stop
         curTp2    := s.tp2
@@ -98,12 +104,15 @@ if curId != "" and strategy.position_size == 0 and strategy.closedtrades > ctAtE
         tTime.push(curT)
         tMdl.push(curModel)
         tGrd.push(curGrade)
+        tDir.push(curDir)
+        tOrfb.push(curTg == "ORFB")
     curId := ""
 
 // 4) Stats table: R-multiples by trend tag and by sample half
 statRow(int mode) =>
     // mode: 0 all · 1 EARLY · 2 CONFIRMED · 3 CONTINUATION · 4 LEGACY · 5 A+ · 6 A · 7 B
     //       8 with-trend · 9 neutral · 10 countertrend · 11 first half · 12 second half
+    //       13 ORB · 14 OR false break · 15 longs · 16 shorts
     int   n = 0
     int   w = 0
     float sum = 0.0
@@ -115,7 +124,9 @@ statRow(int mode) =>
             int  tt = tTime.get(i)
             int  tm = tMdl.get(i)
             int  gr = tGrd.get(i)
-            bool use = mode == 0 or (mode >= 1 and mode <= 3 and tm == mode) or (mode == 4 and tm == 0) or (mode == 5 and gr == 3) or (mode == 6 and gr == 2) or (mode == 7 and gr == 1) or (mode == 8 and tg == 1) or (mode == 9 and tg == 0) or (mode == 10 and tg == -1) or (mode == 11 and tt < midT) or (mode == 12 and tt >= midT)
+            int  dr = tDir.get(i)
+            bool fb = tOrfb.get(i)
+            bool use = (mode == 13 and tm == 4) or (mode == 14 and fb) or (mode == 15 and dr == 1) or (mode == 16 and dr == -1) or mode == 0 or (mode >= 1 and mode <= 3 and tm == mode) or (mode == 4 and tm == 0) or (mode == 5 and gr == 3) or (mode == 6 and gr == 2) or (mode == 7 and gr == 1) or (mode == 8 and tg == 1) or (mode == 9 and tg == 0) or (mode == 10 and tg == -1) or (mode == 11 and tt < midT) or (mode == 12 and tt >= midT)
             if use
                 float r = tR.get(i)
                 n   += 1
@@ -139,7 +150,7 @@ maxDdR() =>
     dd
 
 statsTablePos = statsPos == "Bottom right" ? position.bottom_right : statsPos == "Top left" ? position.top_left : position.bottom_left
-var table ST = table.new(statsTablePos, 6, 17, bgcolor = color.new(#131722, 5), border_color = color.new(#2a2e39, 0), border_width = 1, frame_color = color.new(#434651, 0), frame_width = 1)
+var table ST = table.new(statsTablePos, 6, 21, bgcolor = color.new(#131722, 5), border_color = color.new(#2a2e39, 0), border_width = 1, frame_color = color.new(#434651, 0), frame_width = 1)
 
 stCell(int c, int r, string t, color tc = color.white, color bg = na) =>
     table.cell(ST, c, r, t, text_color = tc, bgcolor = bg, text_size = size.small, text_halign = c == 0 ? text.align_left : text.align_right)
@@ -155,15 +166,15 @@ fillStat(int r, string name, int mode) =>
     stCell(5, r, n == 0 ? "—" : (sum >= 0 ? "+" : "") + str.tostring(sum, "0.0") + "R", c)
 
 if barstate.isfirst
-    for r = 0 to 16
+    for r = 0 to 20
         for c = 0 to 5
             table.cell(ST, c, r, "")
     table.merge_cells(ST, 0, 0, 5, 0)
-    table.merge_cells(ST, 0, 15, 5, 15)
-    table.merge_cells(ST, 0, 16, 5, 16)
+    table.merge_cells(ST, 0, 19, 5, 19)
+    table.merge_cells(ST, 0, 20, 5, 20)
 
 if barstate.islast
-    stCell(0, 0, "BACKTEST (R after costs) · " + (v2 ? "v2" : "LEGACY v1") + " · " + mdlOnly + " · " + tagOnly + " · " + sample, color.white, color.new(#2962ff, 60))
+    stCell(0, 0, "BACKTEST (R after costs) · " + (v2 ? "v3" : "LEGACY v1") + " · " + mdlOnly + " · " + tagOnly + " · " + sample, color.white, color.new(#2962ff, 60))
     color hc = color.new(color.white, 45)
     stCell(0, 1, "Group", hc)
     stCell(1, 1, "Trades", hc)
@@ -175,20 +186,24 @@ if barstate.islast
     fillStat(3, v2 ? "EARLY" : "LEGACY", v2 ? 1 : 4)
     fillStat(4, v2 ? "CONFIRMED" : "—", v2 ? 2 : 99)
     fillStat(5, v2 ? "CONTINUATION" : "—", v2 ? 3 : 99)
-    fillStat(6, "Grade A+", 5)
-    fillStat(7, "Grade A", 6)
-    fillStat(8, "Grade B", 7)
-    fillStat(9, "With-trend", 8)
-    fillStat(10, "Neutral", 9)
-    fillStat(11, "Countertrend", 10)
-    fillStat(12, "1st half", 11)
-    fillStat(13, "2nd half", 12)
-    stCell(0, 14, "Sessions (RTH opens)")
-    stCell(1, 14, str.tostring(nSess))
-    stCell(2, 14, "Trades/session")
-    stCell(3, 14, nSess > 0 ? str.tostring(float(tR.size()) / nSess, "0.0") : "—")
-    stCell(4, 14, "Max DD")
-    stCell(5, 14, str.tostring(maxDdR(), "0.0") + "R")
-    stCell(0, 15, "Win = trade closed above 0R after costs (a break-even after TP1 can be slightly negative). Exp. R = average R per trade = expectancy.", color.new(color.white, 50))
+    fillStat(6, v2 ? "ORB" : "—", v2 ? 13 : 99)
+    fillStat(7, v2 ? "OR false break" : "—", v2 ? 14 : 99)
+    fillStat(8, "Grade A+", 5)
+    fillStat(9, "Grade A", 6)
+    fillStat(10, "Grade B", 7)
+    fillStat(11, "With-trend", 8)
+    fillStat(12, "Neutral", 9)
+    fillStat(13, "Countertrend", 10)
+    fillStat(14, "Longs", 15)
+    fillStat(15, "Shorts", 16)
+    fillStat(16, "1st half", 11)
+    fillStat(17, "2nd half", 12)
+    stCell(0, 18, "Sessions (RTH opens)")
+    stCell(1, 18, str.tostring(nSess))
+    stCell(2, 18, "Trades/session")
+    stCell(3, 18, nSess > 0 ? str.tostring(float(tR.size()) / nSess, "0.0") : "—")
+    stCell(4, 18, "Max DD")
+    stCell(5, 18, str.tostring(maxDdR(), "0.0") + "R")
+    stCell(0, 19, "Win = trade closed above 0R after costs (a break-even after TP1 can be slightly negative). Exp. R = average R per trade = expectancy. PF = gross win R / gross loss R. OR false break = EARLY/CONFIRMED from a sweep of ORH/ORL. Past days have no news code: news is not in this test.", color.new(color.white, 50))
     string note = "Max DD " + str.tostring(maxDdR(), "0.0") + "R · skipped: " + str.tostring(skippedBusy) + " in position, " + str.tostring(skippedFilt) + " filtered · history " + str.format_time(firstT, "MM-dd", tz) + "→" + str.format_time(last_bar_time, "MM-dd", tz) + (tR.size() < 30 ? " · under 30 trades: NOT significant" : "")
-    stCell(0, 16, note, tR.size() < 30 ? color.new(#ffb74d, 0) : color.new(color.white, 40))
+    stCell(0, 20, note, tR.size() < 30 ? color.new(#ffb74d, 0) : color.new(color.white, 40))

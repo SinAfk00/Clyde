@@ -1,5 +1,5 @@
 //@version=6
-// @description MNQ core detection library, shared by the indicator and the (later) strategy. Phase 2: HTF bias engine. Phase 3: liquidity pools, equal highs/lows, sweep classification, RVOL baseline. Phase 4: estimated order flow (Tier C). Phases 5-6: 1M execution, risk, score. V2: three entry models (early, confirmed, continuation) with weighted confluence and A+/A/B grades. Structure + trend score per HTF, combined bias, alignment, bias label, setup trend tag, premium/discount. All values come from CONFIRMED higher-timeframe bars only. The bias is information only: it never gates a setup.
+// @description MNQ core detection library, shared by the indicator and the (later) strategy. Phase 2: HTF bias engine. Phase 3: liquidity pools, equal highs/lows, sweep classification, RVOL baseline. Phase 4: estimated order flow (Tier C). Phases 5-6: 1M execution, risk, score. V2: three entry models (early, confirmed, continuation) with weighted confluence and A+/A/B grades. V3: NY opening range feed (09:30-09:45 New York), ORB model, news-code parser and news/macro score points. Structure + trend score per HTF, combined bias, alignment, bias label, setup trend tag, premium/discount. All values come from CONFIRMED higher-timeframe bars only. The bias is information only: it never gates a setup.
 library("MNQCore", overlay = true)
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -17,6 +17,10 @@ library("MNQCore", overlay = true)
 //     8 Prior day · 9 Prior week · 10 Overnight (v2, 18:00-09:30; ranks
 //     between Prior NY and Prior day)
 //  V2 entry model          :  0 Legacy (v1) · 1 EARLY · 2 CONFIRMED · 3 CONTINUATION
+//                             4 ORB (opening-range breakout: acceptance or retest)
+//  Signal tag              :  "ORFB" = EARLY/CONFIRMED from a sweep of ORH/ORL (OR false breakout)
+//                             "ACCEPT" / "RETEST" = how an ORB entered
+//  News interpretation     : +1 bullish for Nasdaq · -1 bearish · 0 neutral · na unknown
 //  V2 grade                :  3 A+ · 2 A · 1 B · 0 below minimum (no signal)
 //  V2 sweep grade          :  2 Strong · 1 Acceptable · 0 Weak (not traded)
 //  Pool side               : +1 high pool (buy-side liquidity; its sweep is bearish)
@@ -1740,6 +1744,8 @@ export type V2Ctx
     float vwap
     int   regime
     bool  cvdAgree
+    int   newsMacro = 0
+    bool  newsOk    = false
 
 // @type One signal (all models, legacy included), with its plan and live status.
 // @field id Setup ID, e.g. LONG-E-261215-0947-PDL. One signal per ID.
@@ -1787,6 +1793,7 @@ export type Sig
     int    bar
     int    t
     int    status   = 0
+    string tag      = ""
 
 // @function V2 sweep grade. Penetration, depth versus the session ATR, reclaim speed and rejection; RVOL is NOT a gate (it adds score points later).
 // @param e Resolved sweep event (class 1, 2 or 3).
@@ -2084,6 +2091,29 @@ export v2Entry(int model, int dir, string id, float entry, float anchor, float a
             out := Sig.new(id = id, model = model, dir = dir, entry = entry, stop = stop, riskPts = r, tp1 = tp1, tp2 = tp2, tp1Name = n1, tp2Name = n2, rr1 = math.abs(tp1 - entry) / r, rr2 = math.abs(tp2 - entry) / r, qty = math.min(p.maxQty, int(math.floor(p.riskUsd / (r * p.pointValue)))), stopNote = note, bar = bi, t = t)
     [out, why]
 
+// Context points shared by every v2/v3 model: HTF bias, estimated CVD, room to TP2, news + macro.
+ctxTail(int sc0, string tx0, Sig s, V2Ctx x) =>
+    int    d  = s.dir
+    int    sc = sc0
+    string tx = tx0
+    int ht = x.trendTag == 1 ? (x.alignCode == 3 ? 10 : 6) : x.trendTag == -1 ? -4 : 0
+    if ht != 0
+        sc += ht
+        tx := addPts(tx, ht > 0 ? "with the HTF bias" : "against the HTF bias", ht)
+    if x.cvdAgree
+        sc += 5
+        tx := addPts(tx, "est. CVD agrees (last 5 bars)", 5)
+    if s.rr2 >= 3
+        sc += 5
+        tx := addPts(tx, "TP2 ≥ 3R", 5)
+    if x.newsOk
+        int nm = x.newsMacro * d
+        int np = nm >= 25 ? 8 : nm >= 10 ? 4 : nm <= -25 ? -8 : nm <= -10 ? -4 : 0
+        if np != 0
+            sc += np
+            tx := addPts(tx, (np > 0 ? "news + macro agree (" : "news + macro against (") + str.tostring(x.newsMacro) + ")", np)
+    [sc, tx]
+
 // @function V2 confidence score, 0..100. PRIORS, uncalibrated, NOT a win probability. A missing optional item lowers the score; it never blocks the trade on its own.
 // @param s Signal with its plan.
 // @param r Reversal setup (models 1-2), na for continuation.
@@ -2160,16 +2190,9 @@ export scoreV2(Sig s, Rev r, string zones, float trigBody, V2Ctx x, V2Params p) 
         if rg != 0
             sc += rg
             tx := addPts(tx, rg > 0 ? "trending market" : "1M tape trending against", rg)
-    int ht = x.trendTag == 1 ? (x.alignCode == 3 ? 10 : 6) : x.trendTag == -1 ? -4 : 0
-    if ht != 0
-        sc += ht
-        tx := addPts(tx, ht > 0 ? "with the HTF bias" : "against the HTF bias", ht)
-    if x.cvdAgree
-        sc += 5
-        tx := addPts(tx, "est. CVD agrees (last 5 bars)", 5)
-    if s.rr2 >= 3
-        sc += 5
-        tx := addPts(tx, "TP2 ≥ 3R", 5)
+    [sc2, tx2] = ctxTail(sc, tx, s, x)
+    sc := sc2
+    tx := tx2
     if s.model == 1
         sc -= p.earlyPenalty
         tx := addPts(tx, "early: structure not confirmed yet", -p.earlyPenalty)
@@ -2195,7 +2218,7 @@ export gradeText(int g) =>
 // @param m Model code.
 // @returns Text.
 export modelText(int m) =>
-    string s = m == 1 ? "EARLY" : m == 2 ? "CONFIRMED" : m == 3 ? "CONTINUATION" : "LEGACY"
+    string s = m == 1 ? "EARLY" : m == 2 ? "CONFIRMED" : m == 3 ? "CONTINUATION" : m == 4 ? "ORB" : "LEGACY"
     s
 
 // @function Signal status text.
@@ -2234,6 +2257,368 @@ export sigTrack(Sig s, float h, float l, int bi, int maxBars) =>
         else if bi - s.bar >= maxBars
             s.status := 3
     s.status
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  V3: NY OPENING RANGE, ORB MODEL, NEWS CODE
+// ═══════════════════════════════════════════════════════════════════════════
+
+// @function Opening-range feed for a 15-minute request from a chart at or below 15m. The 09:30 New York 15m bar IS the 09:30-09:45 range (CME 15m bars start at 18:00 New York, so one opens at 09:30 all year, DST included). Returns the state of the PREVIOUS 15m bar: requested with lookahead_on, a chart bar sees the range from 09:45 on, never earlier.
+// @returns [ORH, ORL, range start time]
+export orFeed() =>
+    var float h = na
+    var float l = na
+    var int   t = na
+    if hour(time, "America/New_York") == 9 and minute(time, "America/New_York") == 30
+        h := high
+        l := low
+        t := time
+    [h[1], l[1], t[1]]
+
+// @function Opening-range feed for a chart ABOVE 15m (requested with lookahead_off, so it reads the last closed 15m bar inside the chart bar). The range is stored on the 15m bar after it (09:45), from closed values only.
+// @returns [ORH, ORL, range start time]
+export orFeedLtf() =>
+    var float h = na
+    var float l = na
+    var int   t = na
+    if hour(time[1], "America/New_York") == 9 and minute(time[1], "America/New_York") == 30
+        h := high[1]
+        l := low[1]
+        t := time[1]
+    [h, l, t]
+
+// @type One economic event or release from the news code.
+// @field t Release time (UNIX ms).
+// @field name Event name as the source gives it.
+// @field impact "H" high · "M" medium · "L" low.
+// @field actual Actual figure as published ("" before the release or when the source has none).
+// @field forecast Consensus forecast ("" if none).
+// @field previous Previous figure ("" if none).
+// @field interp Interpretation for Nasdaq from the companion: +1 bullish · -1 bearish · 0 neutral · na unknown.
+// @field source Data source name.
+export type NewsEv
+    int    t
+    string name
+    string impact   = "M"
+    string actual   = ""
+    string forecast = ""
+    string previous = ""
+    int    interp
+    string source   = ""
+
+// @type Parsed news code (companion output or typed by hand).
+// @field ok At least one field was read.
+// @field err Parse problems ("" when none).
+// @field gen When the code was generated (UNIX ms). Typed codes without gen= use 09:15 New York of that day.
+// @field genTyped true when gen= was missing.
+// @field day Trading day the code is for (New York date, yyyy-MM-dd).
+// @field score News score -100..+100 (na when none).
+// @field src Sources named in the code.
+// @field hl Newest headline.
+// @field hlSrc Its source.
+// @field hlT Its publication time (UNIX ms).
+// @field hlInterp Its interpretation (+1 / 0 / -1 / na).
+// @field evs Events, in the order given.
+export type NewsPack
+    bool          ok       = false
+    string        err      = ""
+    int           gen
+    bool          genTyped = false
+    string        day      = ""
+    float         score
+    string        src      = ""
+    string        hl       = ""
+    string        hlSrc    = ""
+    int           hlT
+    int           hlInterp
+    array<NewsEv> evs
+
+// Text without leading / trailing spaces ("" when blank).
+trimS(string x) => str.match(x, "\\S(?:.*\\S)?")
+
+newsTime(string tok, int y, int m, int d) =>
+    int res = na
+    if str.contains(tok, ":")
+        array<string> hm = str.split(tok, ":")
+        if hm.size() == 2
+            float hh = str.tonumber(hm.get(0))
+            float mi = str.tonumber(hm.get(1))
+            if not na(hh) and not na(mi) and not na(y)
+                res := timestamp("America/New_York", y, m, d, int(hh), int(mi))
+    else
+        float u = str.tonumber(tok)
+        if not na(u)
+            res := int(u) * 1000
+    res
+
+newsInt(string tok) =>
+    string t = str.replace_all(tok, "+", "")
+    float  v = str.tonumber(t)
+    int    r = na(v) ? na : int(v)
+    r
+
+// @function Parses the news code. Fields are separated by | or new lines; values inside a field by ~.
+//   MNQNEWS1 | gen=<unix s> | day=<yyyy-MM-dd> | score=<-100..100> | src=<names>
+//   hl=<headline>~<source>~<unix s>~<+1/0/-1>
+//   ev=<unix s or HH:MM New York>~<name>~<H/M/L>~<actual>~<forecast>~<previous>~<+1/0/-1>~<source>
+//   Nothing is invented: a missing field stays empty.
+// @param code The text from the input.
+// @param nowT Current time (timenow), used only for the default day.
+// @returns NewsPack.
+export parseNews(string code, int nowT) =>
+    NewsPack p = NewsPack.new(evs = array.new<NewsEv>())
+    string c = str.replace_all(str.replace_all(code, "\r", ""), "\n", "|")
+    if str.length(trimS(c)) > 0
+        array<string> parts = str.split(c, "|")
+        string dayS = na(nowT) ? "" : str.format_time(nowT, "yyyy-MM-dd", "America/New_York")
+        for tk in parts
+            string s0 = trimS(tk)
+            if str.startswith(s0, "day=")
+                dayS := trimS(str.substring(s0, 4))
+        int y  = int(str.tonumber(str.substring(dayS, 0, 4)))
+        int mo = int(str.tonumber(str.substring(dayS, 5, 7)))
+        int dd = int(str.tonumber(str.substring(dayS, 8, 10)))
+        p.day := dayS
+        if na(y) or na(mo) or na(dd)
+            p.err := "day= must be yyyy-MM-dd"
+        for tk in parts
+            string s0 = trimS(tk)
+            int    eq = str.pos(s0, "=")
+            if not na(eq) and eq > 0
+                string k = str.lower(trimS(str.substring(s0, 0, eq)))
+                string v = trimS(str.substring(s0, eq + 1))
+                if k == "gen"
+                    float g = str.tonumber(v)
+                    p.gen := na(g) ? na : int(g) * 1000
+                    p.ok  := true
+                else if k == "score"
+                    float sc = str.tonumber(str.replace_all(v, "+", ""))
+                    p.score := na(sc) ? na : math.max(-100.0, math.min(100.0, sc))
+                    p.ok    := true
+                else if k == "src"
+                    p.src := v
+                else if k == "hl"
+                    array<string> f = str.split(v, "~")
+                    int ht = f.size() > 2 ? newsTime(trimS(f.get(2)), y, mo, dd) : na
+                    if f.size() >= 1 and (p.hl == "" or (not na(ht) and (na(p.hlT) or ht >= p.hlT)))
+                        p.hl       := trimS(f.get(0))
+                        p.hlSrc    := f.size() > 1 ? trimS(f.get(1)) : ""
+                        p.hlT      := ht
+                        p.hlInterp := f.size() > 3 ? newsInt(trimS(f.get(3))) : na
+                        p.ok       := true
+                else if k == "ev"
+                    array<string> f = str.split(v, "~")
+                    if f.size() >= 2
+                        int et = newsTime(trimS(f.get(0)), y, mo, dd)
+                        if na(et)
+                            p.err := "event time not readable: " + f.get(0)
+                        else
+                            NewsEv e = NewsEv.new(t = et, name = trimS(f.get(1)))
+                            if f.size() > 2
+                                e.impact := str.upper(trimS(f.get(2)))
+                            if f.size() > 3
+                                e.actual := trimS(f.get(3))
+                            if f.size() > 4
+                                e.forecast := trimS(f.get(4))
+                            if f.size() > 5
+                                e.previous := trimS(f.get(5))
+                            if f.size() > 6
+                                e.interp := newsInt(trimS(f.get(6)))
+                            if f.size() > 7
+                                e.source := trimS(f.get(7))
+                            p.evs.push(e)
+                            p.ok := true
+        if na(p.gen) and p.ok and not na(y)
+            p.gen      := timestamp("America/New_York", y, mo, dd, 9, 15)
+            p.genTyped := true
+    p
+
+// @function Interpretation text.
+// @param i +1 / 0 / -1 / na.
+// @returns Text.
+export interpText(int i) =>
+    string s = na(i) ? "interpretation n/a" : i > 0 ? "bullish for NQ" : i < 0 ? "bearish for NQ" : "neutral for NQ"
+    s
+
+// @function Daily bias label from a -100..+100 score.
+// @param x Score.
+// @returns Strong Bullish / Bullish / Neutral / Bearish / Strong Bearish.
+export dailyLabel(float x) =>
+    string s = na(x) ? "n/a" : x >= 50 ? "Strong Bullish" : x >= 20 ? "Bullish" : x <= -50 ? "Strong Bearish" : x <= -20 ? "Bearish" : "Neutral"
+    s
+
+// @type Opening-range breakout state for one side, reset every trading day.
+// @field dir +1 ORH breakout long · -1 ORL breakdown short.
+// @field state 0 waiting · 1 broken (counting closes beyond) · 2 accepted or too extended, waiting for a retest · 3 done today · -1 failed (back inside; can re-arm).
+// @field breakBar Bar of the breakout close.
+// @field nAcc Closes beyond the level since the break.
+// @field baseExt Extreme against the trade since the break (structural stop anchor).
+// @field dispBreak The breakout bar was a displacement candle.
+// @field breakBody Breakout bar body in session ATR.
+// @field touchBar First retest bar.
+// @field touchExt Extreme of the retest (stop anchor of a retest entry).
+// @field attempts Breakouts today.
+// @field rvolBrk RVOL of the breakout bar.
+// @field reason Why it ended.
+export type Orb
+    int    dir
+    int    state     = 0
+    int    breakBar
+    int    nAcc      = 0
+    float  baseExt
+    bool   dispBreak = false
+    float  breakBody
+    int    touchBar
+    float  touchExt
+    int    attempts  = 0
+    float  rvolBrk
+    string reason    = ""
+
+// @function Advances an ORB side by one confirmed bar (or a COPY by the live bar, for the board).
+// @param o Orb.
+// @param b Bar values.
+// @param lvl ORH (longs) or ORL (shorts); na before 09:45.
+// @param buf Close beyond the level by at least this (points).
+// @param tol Retest tolerance and "back inside" tolerance (points).
+// @param needCloses Closes beyond the level for acceptance (a strong breakout bar counts at once).
+// @param maxExtAtr No acceptance entry when the close is farther than x × session ATR from the level (wait for a retest instead).
+// @param expiry Bars after the break before the setup expires.
+// @param maxAttempts Breakouts allowed per day.
+// @param inWin Inside the ORB window.
+// @param rvol RVOL of this bar.
+// @param p V2Params.
+// @param allowEntry false while only observing.
+// @returns 0 nothing · 1 ACCEPT entry · 2 RETEST entry · -1 breakout failed.
+export orbStep(Orb o, V2Bar b, float lvl, float buf, float tol, int needCloses, float maxExtAtr, int expiry, int maxAttempts, bool inWin, float rvol, V2Params p, bool allowEntry) =>
+    int   ev = 0
+    int   d  = o.dir
+    float sA = b.sAtr
+    if not na(lvl) and not na(sA) and sA > 0
+        bool  beyond = d == 1 ? b.c > lvl + buf : b.c < lvl - buf
+        bool  inside = d == 1 ? b.c < lvl - tol : b.c > lvl + tol
+        float ext    = d == 1 ? b.c - lvl : lvl - b.c
+        if o.state == 0 or o.state == -1
+            if inWin and beyond and o.attempts < maxAttempts
+                float rng = b.h - b.l
+                o.state     := 1
+                o.breakBar  := b.bi
+                o.nAcc      := 1
+                o.baseExt   := d == 1 ? b.l : b.h
+                o.dispBreak := d == 1 ? b.dispUp : b.dispDn
+                o.breakBody := math.abs(b.c - b.o) / sA
+                o.rvolBrk   := rvol
+                o.touchBar  := na
+                o.touchExt  := na
+                o.attempts  += 1
+                o.reason    := ""
+                bool strong = math.abs(b.c - b.o) >= p.momBody * sA and rng > 0 and (d == 1 ? b.c >= b.h - 0.25 * rng : b.c <= b.l + 0.25 * rng)
+                if needCloses <= 1 or strong
+                    if ext <= maxExtAtr * sA
+                        if allowEntry
+                            ev := 1
+                    else
+                        o.state := 2
+        else if o.state == 1 or o.state == 2
+            o.baseExt := d == 1 ? math.min(o.baseExt, b.l) : math.max(o.baseExt, b.h)
+            if inside
+                o.state  := -1
+                o.reason := "Breakout failed: close back inside the opening range"
+                ev := -1
+            else if b.bi - o.breakBar > expiry
+                o.state  := 3
+                o.reason := "No entry within " + str.tostring(expiry) + " bars of the breakout"
+            else
+                if o.state == 1
+                    if beyond
+                        o.nAcc += 1
+                    bool dirBar = d == 1 ? b.c > b.o : b.c < b.o
+                    if o.nAcc >= needCloses and beyond and dirBar
+                        if ext <= maxExtAtr * sA
+                            if allowEntry
+                                ev := 1
+                        else
+                            o.state := 2
+                if ev == 0
+                    bool touch = b.bi > o.breakBar and (d == 1 ? b.l <= lvl + tol : b.h >= lvl - tol)
+                    if touch
+                        if na(o.touchBar)
+                            o.touchBar := b.bi
+                        o.touchExt := na(o.touchExt) ? (d == 1 ? b.l : b.h) : d == 1 ? math.min(o.touchExt, b.l) : math.max(o.touchExt, b.h)
+                    if not na(o.touchBar)
+                        float rng2 = b.h - b.l
+                        bool  good = d == 1 ? b.c > b.o and b.c > lvl and b.c >= b.l + 0.5 * rng2 : b.c < b.o and b.c < lvl and b.c <= b.h - 0.5 * rng2
+                        if good and allowEntry
+                            ev := 2
+    ev
+
+// @function What an ORB side still needs (board text).
+// @param o Orb.
+// @param lvl ORH / ORL (na before 09:45).
+// @param buf Breakout buffer (points).
+// @param tol Retest tolerance (points).
+// @param needCloses Closes needed for acceptance.
+// @param inWin Inside the ORB window.
+// @param closeNow Last close.
+// @param expiry Bars before expiry.
+// @param bi Current bar.
+// @returns Text.
+export orbWhy(Orb o, float lvl, float buf, float tol, int needCloses, bool inWin, float closeNow, int expiry, int bi) =>
+    int    d  = o.dir
+    string nm = d == 1 ? "ORH" : "ORL"
+    string s  = ""
+    if na(lvl)
+        s := "ORB: opening range not complete yet"
+    else if o.state == 3
+        s := "ORB done today" + (o.reason == "" ? "" : " · " + o.reason)
+    else if o.state == 0 or o.state == -1
+        s := not inWin ? "ORB: outside the ORB window" : "ORB: needs a close " + (d == 1 ? "above " : "below ") + fmtPt(d == 1 ? lvl + buf : lvl - buf) + " (" + (d == 1 ? "+" : "") + fmtPt(lvl + d * buf - closeNow) + " pt)" + (o.state == -1 ? " · last breakout failed" : "")
+    else if o.state == 1
+        s := "ORB: " + nm + " broken ✓ · " + str.tostring(o.nAcc) + "/" + str.tostring(needCloses) + " closes beyond, or retest " + nm + " " + fmtPt(lvl) + " ±" + fmtPt(tol) + " (" + str.tostring(math.max(0, expiry - (bi - o.breakBar))) + " bars left)"
+    else
+        s := "ORB: accepted / extended → retest " + nm + " " + fmtPt(lvl) + " ±" + fmtPt(tol) + " with a " + (d == 1 ? "bullish" : "bearish") + " close" + (na(o.touchBar) ? "" : " · retesting") + " (" + str.tostring(math.max(0, expiry - (bi - o.breakBar))) + " bars left)"
+    s
+
+// @function ORB confidence score, 0..100. PRIORS, uncalibrated, NOT a win probability.
+// @param s Signal with its plan.
+// @param o Orb at the trigger.
+// @param orRangeAtr Opening range width in session ATR.
+// @param x V2Ctx.
+// @param p V2Params.
+// @returns [score, breakdown]
+export scoreOrb(Sig s, Orb o, float orRangeAtr, V2Ctx x, V2Params p) =>
+    int    d  = s.dir
+    int    sc = 20
+    string tx = addPts("Confidence (priors, not a probability)", s.tag == "RETEST" ? "breakout, then a retest that held (required)" : "breakout accepted (required)", 20)
+    if s.tag == "RETEST"
+        sc += 6
+        tx := addPts(tx, "retest entry (tighter stop)", 6)
+    int dp = o.dispBreak ? 8 : nz(o.breakBody) >= 0.8 ? 5 : 0
+    if dp > 0
+        sc += dp
+        tx := addPts(tx, o.dispBreak ? "displacement breakout candle" : "strong breakout bar", dp)
+    int rv = na(o.rvolBrk) ? 0 : o.rvolBrk >= 1.5 ? 8 : o.rvolBrk >= 1.0 ? 4 : o.rvolBrk < 0.7 ? -4 : 0
+    if rv != 0
+        sc += rv
+        tx := addPts(tx, "breakout RVOL " + fmtPt(o.rvolBrk), rv)
+    if not na(x.vwap)
+        bool withVw = d == 1 ? s.entry > x.vwap : s.entry < x.vwap
+        int  vp     = withVw ? 8 : -6
+        sc += vp
+        tx := addPts(tx, withVw ? "entry on the VWAP side" : "entry on the wrong side of VWAP", vp)
+    int s5 = x.h5State == d ? 8 : x.h5State == -d ? -4 : 0
+    if s5 != 0
+        sc += s5
+        tx := addPts(tx, s5 > 0 ? "5M structure agrees" : "5M structure against", s5)
+    int rg = x.regime == d ? 5 : x.regime == -d ? -3 : 0
+    if rg != 0
+        sc += rg
+        tx := addPts(tx, rg > 0 ? "1M tape trending with the break" : "1M tape trending against", rg)
+    int wd = na(orRangeAtr) ? 0 : orRangeAtr <= 2.0 ? 4 : orRangeAtr >= 4.0 ? -4 : 0
+    if wd != 0
+        sc += wd
+        tx := addPts(tx, wd > 0 ? "tight opening range (" + fmtPt(orRangeAtr) + "×ATR)" : "wide opening range (" + fmtPt(orRangeAtr) + "×ATR)", wd)
+    [sc2, tx2] = ctxTail(sc, tx, s, x)
+    [math.max(0, math.min(100, sc2)), tx2]
 
 // Library preview output (not used by importers).
 plot(close, "Library preview", display = display.none)

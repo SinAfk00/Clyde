@@ -1,8 +1,8 @@
 //@version=6
-indicator("MNQ Engine · v2 (early · confirmed · continuation entries)", shorttitle = "MNQ v2", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 100)
+indicator("MNQ Engine · v3 (NY opening range · news · ORB + v2 entries)", shorttitle = "MNQ v3", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 100)
 
 // ▼▼▼ Replace YOUR_USERNAME with your TradingView username, and 3 with the library version you published. ▼▼▼
-import YOUR_USERNAME/MNQCore/4 as core
+import YOUR_USERNAME/MNQCore/5 as core
 
 // ═══════════════════════════════ INPUTS: PHASE 2 ══════════════════════════
 string G_GUARD = "Chart guard"
@@ -57,6 +57,57 @@ float  minRoomR  = input.float(1.5, "No signal if the nearest opposing pool is c
 int    scoreB    = input.int(45, "Grade B from score", minval = 0, maxval = 100, group = G_V2R, inline = "gr")
 int    scoreA    = input.int(60, "A from", minval = 0, maxval = 100, group = G_V2R, inline = "gr")
 int    scoreAp   = input.int(75, "A+ from", minval = 0, maxval = 100, group = G_V2R, inline = "gr")
+
+// ═══════════════════════════════ INPUTS: V3 TIME, NY OPENING, NEWS ════════
+string G_TM = "My time (shown everywhere)"
+string myClock = input.string("Auto · Africa/Casablanca", "My clock", options = ["Auto · Africa/Casablanca", "Fixed UTC+0", "Fixed UTC+1"], group = G_TM, tooltip = "Every time on the board, labels, tooltips and alerts uses this clock. Sessions are always calculated in New York time, DST included. Morocco has been on permanent UTC+0 since 2026-09-20 (tz database 2026c). If the board clock is one hour off your phone, TradingView's time-zone data is older: choose 'Fixed UTC+0'.")
+string myPlace = input.string("Morocco", "Location name", group = G_TM)
+
+string G_OR = "NY opening range (every timeframe)"
+bool   showOR    = input.bool(true, "Draw ORH / ORL: 09:30–09:45 New York, every day", group = G_OR, tooltip = "Built from the 09:30 New York 15-minute bar, so it is exact on 1m, 2m, 5m and every higher intraday chart. Drawn from 09:45 New York (never earlier) and never moved afterwards.")
+int    orDays    = input.int(5, "Days of ORH / ORL kept on the chart", minval = 1, maxval = 30, group = G_OR)
+bool   showORMid = input.bool(false, "Also draw the OR midpoint", group = G_OR)
+bool   showORBox = input.bool(true, "Shade the 15-minute range", group = G_OR)
+color  orCol     = input.color(#42a5f5, "OR colour", group = G_OR)
+bool   alertOR   = input.bool(true, "alert(): NY open in 15 min · OR complete", group = G_OR)
+
+string G_ORB = "ORB entries (1m, v2 engine)"
+bool   useOrb      = input.bool(true, "ORH breakout long / ORL breakdown short", group = G_ORB, tooltip = "The OR false breakout is the EARLY / CONFIRMED reversal from a sweep of ORH / ORL; its label says OR-FB.")
+string orbSess     = input.session("0945-1130", "ORB window (New York)", group = G_ORB)
+float  orbBufAtr   = input.float(0.05, "Breakout: close beyond ORH/ORL by ≥ x × session ATR", minval = 0.0, step = 0.01, group = G_ORB)
+float  orbTolAtr   = input.float(0.20, "Retest / back-inside tolerance: x × session ATR", minval = 0.0, step = 0.05, group = G_ORB)
+int    orbCloses   = input.int(2, "Acceptance: closes beyond the level", minval = 1, maxval = 5, group = G_ORB, tooltip = "A strong breakout bar (body ≥ the MSS-momentum body, close in its outer quarter) counts at once: the early ORB entry.")
+float  orbMaxExt   = input.float(1.0, "No chasing: acceptance entry only within x × session ATR of the level", minval = 0.1, step = 0.1, group = G_ORB, tooltip = "Farther away, the setup waits for a retest of the level instead.")
+int    orbExpiry   = input.int(45, "Breakout setup expires after N bars", minval = 5, maxval = 300, group = G_ORB)
+int    orbAttempts = input.int(2, "Breakouts per side per day", minval = 1, maxval = 5, group = G_ORB)
+
+string G_NW = "News (companion code or manual)"
+string newsCode   = input.text_area("", "News code", group = G_NW, tooltip = "Paste the code the companion prints (news/mnq_news.py), or type one, e.g.\nday=2026-12-16|score=-20|ev=08:30~CPI m/m~H~~0.3%~0.2%\nTimes as HH:MM are New York. Pine cannot read news sites: this code is how news reaches the indicator. Nothing is invented: empty fields stay empty.")
+string newsManual = input.string("Use the code", "Manual news bias", options = ["Use the code", "Strong bullish", "Bullish", "Neutral", "Bearish", "Strong bearish"], group = G_NW, tooltip = "Your own read of today's news when you have no code. Overrides the code's score (events from the code still show).")
+int    newsMaxAge = input.int(240, "News score expires N minutes after the code was generated", minval = 15, maxval = 1440, group = G_NW)
+int    lockBefore = input.int(5, "No new signal from N min before a high-impact release", minval = 0, maxval = 60, group = G_NW)
+int    lockAfter  = input.int(5, "…until N min after it (price confirms first)", minval = 0, maxval = 60, group = G_NW)
+int    warnMin    = input.int(15, "Warn N minutes before a high-impact release", minval = 1, maxval = 120, group = G_NW)
+bool   alertNews  = input.bool(true, "alert(): high-impact release warnings", group = G_NW, tooltip = "An alert keeps the inputs it was created with: after pasting a new code, re-create the alert. The companion's Telegram messages do not have this limit.")
+
+string G_MC = "Daily bias (-100..+100)"
+bool   useMacro = input.bool(true, "Use the live macro tape (yields, dollar, semis)", group = G_MC)
+string symYld   = input.symbol("TVC:US10Y", "US 10Y yield", group = G_MC)
+string symDxy   = input.symbol("TVC:DXY", "US Dollar Index", group = G_MC)
+string symSemi  = input.symbol("NASDAQ:SMH", "Semiconductors", group = G_MC)
+string symLead  = input.symbol("NASDAQ:NVDA", "Tech leader", group = G_MC)
+float  yldFull  = input.float(4.0, "Full weight at a yield move of x bp", minval = 0.5, step = 0.5, group = G_MC, inline = "f1")
+float  dxyFull  = input.float(0.30, "dollar x %", minval = 0.05, step = 0.05, group = G_MC, inline = "f1")
+float  semiFull = input.float(1.5, "Full weight at semis / leader x %", minval = 0.1, step = 0.1, group = G_MC, inline = "f2")
+float  nqFull   = input.float(0.8, "MNQ x %", minval = 0.1, step = 0.1, group = G_MC, inline = "f2")
+int    wNews    = input.int(30, "Weights: news", minval = 0, maxval = 100, group = G_MC, inline = "w1")
+int    wYld     = input.int(12, "yields", minval = 0, maxval = 100, group = G_MC, inline = "w1")
+int    wDxy     = input.int(8, "dollar", minval = 0, maxval = 100, group = G_MC, inline = "w1")
+int    wSemi    = input.int(10, "semis", minval = 0, maxval = 100, group = G_MC, inline = "w2")
+int    wLead    = input.int(5, "leader", minval = 0, maxval = 100, group = G_MC, inline = "w2")
+int    wPx      = input.int(10, "MNQ move", minval = 0, maxval = 100, group = G_MC, inline = "w2")
+int    wVw      = input.int(5, "VWAP", minval = 0, maxval = 100, group = G_MC, inline = "w3")
+int    wStr     = input.int(20, "HTF structure", minval = 0, maxval = 100, group = G_MC, inline = "w3", tooltip = "One headline can never decide the bias: news is capped at its weight (30 of 100 by default). Moves are measured from the 18:00 New York Globex open.")
 
 string G_STR = "HTF structure (each HTF)"
 int    pivotLen    = input.int(3, "Swing pivot length L", minval = 1, maxval = 10, group = G_STR)
@@ -163,7 +214,7 @@ string G_D = "Display"
 bool   showTable  = input.bool(true, "Show dashboard", group = G_D)
 string boardMode  = input.string("Simple", "Board", options = ["Simple", "Detailed"], group = G_D, tooltip = "Simple: what you need for entries. Detailed adds the HTF numbers, estimated flow and the self-checks.")
 string tablePosIn = input.string("Top right", "Dashboard position", options = ["Top right", "Top left", "Bottom right", "Bottom left", "Middle right"], group = G_D)
-string tz         = input.string("America/New_York", "Display timezone", group = G_D)
+string tz         = myClock == "Fixed UTC+0" ? "UTC+0" : myClock == "Fixed UTC+1" ? "UTC+1" : "Africa/Casablanca"   // display only; sessions use New York
 string markerMode = input.string("None", "HTF BOS / CHoCH markers", options = ["None", "4H", "4H + 1H", "All"], group = G_D)
 color  bullCol    = input.color(#26a69a, "Bullish", group = G_D, inline = "c")
 color  bearCol    = input.color(#ef5350, "Bearish", group = G_D, inline = "c")
@@ -205,7 +256,7 @@ if viewMode and not allowView
 if not allowOtherSymbol and syminfo.root != "MNQ"
     runtime.error("MNQ Engine needs MNQ1! (this chart is " + syminfo.tickerid + "). For testing only, turn on 'Allow a non-MNQ symbol'.")
 
-// ═══════════════════════════════ HTF REQUESTS (7 in total) ════════════════
+// ═══════════════════════════════ HTF REQUESTS (13 in total) ═══════════════
 // Every library feed returns x[1] and is requested with lookahead_on: the
 // expr[1] + lookahead_on pattern. Only CLOSED HTF bars are ever used.
 // A feed below the chart timeframe is not real HTF data: it is requested on the
@@ -240,6 +291,19 @@ float pdl = okD ? pdlr : na
 int   pdo = okD ? pdor : na
 int   pdc = okD ? pdcr : na
 float pwh = okW ? pwhr : na
+// NY opening range: the 09:30 New York 15m bar (exact on every chart timeframe). 2 requests, one of them masked.
+bool  orLe15 = chartSec <= 900
+[orH1, orL1, orT1] = request.security(syminfo.tickerid, orLe15 ? "15" : timeframe.period, core.orFeed(), lookahead = barmerge.lookahead_on)
+[orH2, orL2, orT2] = request.security(syminfo.tickerid, orLe15 ? timeframe.period : "15", core.orFeedLtf())
+float orH = chartSec >= 86400 * 7 ? na : orLe15 ? orH1 : orH2
+float orL = chartSec >= 86400 * 7 ? na : orLe15 ? orL1 : orL2
+int   orT = chartSec >= 86400 * 7 ? na : orLe15 ? orT1 : orT2
+// Macro tape: last CLOSED chart-timeframe bar of each symbol (expr[1] + lookahead_on). 4 requests.
+macroPx(simple string sym) => request.security(sym, timeframe.period, close[1], lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+float yldNow  = macroPx(symYld)
+float dxyNow  = macroPx(symDxy)
+float semiNow = macroPx(ticker.modify(symSemi, session.extended))
+float leadNow = macroPx(ticker.modify(symLead, session.extended))
 float pwl = okW ? pwlr : na
 int   pwo = okW ? pwor : na
 int   pwc = okW ? pwcr : na
@@ -761,6 +825,211 @@ retire(core.Setup s, string why) =>
     setupHist.push(s)
     true
 
+// ═══════════════════════════════ V3: MY TIME · NY OPENING RANGE ═══════════
+// Sessions are calculated in New York time (DST included). Every displayed time uses `tz`
+// (Africa/Casablanca by default), so nothing has to be converted by hand.
+string NY   = "America/New_York"
+int    nowT = timenow
+fmtM(int t) => na(t) ? "n/a" : str.format_time(t, "HH:mm", tz)
+fmtNY(int t) => na(t) ? "n/a" : str.format_time(t, "HH:mm", NY)
+nyAt(int t, int hh, int mm) => timestamp(NY, year(t, NY), month(t, NY), dayofmonth(t, NY), hh, mm)
+fmtDur(int ms) =>
+    int m = int(math.abs(ms) / 60000)
+    m >= 60 ? str.tostring(int(m / 60)) + "h " + str.format("{0,number,00}", m % 60) + "m" : str.tostring(m) + " min"
+// Next New York session open (weekends skipped; Pine does not know exchange holidays).
+nextOpen(int t) =>
+    int res = nyAt(t, 9, 30)
+    int dw0 = dayofweek(t, NY)
+    if t >= nyAt(t, 16, 0) or dw0 == dayofweek.saturday or dw0 == dayofweek.sunday
+        for k = 1 to 7
+            int c  = t + k * 86400000
+            int dw = dayofweek(c, NY)
+            if dw != dayofweek.saturday and dw != dayofweek.sunday
+                res := nyAt(c, 9, 30)
+                break
+    res
+minOfDay(int t, string zone) => hour(t, zone) * 60 + minute(t, zone)
+wrapMin(int m) => m > 720 ? m - 1440 : m < -720 ? m + 1440 : m
+offTxt(int m) => (m >= 0 ? "+" : "−") + str.tostring(math.abs(m) / 60, "#.##") + "h"
+int    offNy  = wrapMin(minOfDay(nowT, tz) - minOfDay(nowT, NY))     // my clock minus New York
+int    offUtc = wrapMin(minOfDay(nowT, tz) - minOfDay(nowT, "UTC"))  // my clock minus UTC
+
+// Opening range of the bar's own New York day. Confirmed from 09:45 New York; values never change after that.
+int    nyMin   = minOfDay(time, NY)
+string barDay  = str.format_time(time, "yyyy-MM-dd", NY)
+bool   orToday = not na(orT) and not na(orH) and str.format_time(orT, "yyyy-MM-dd", NY) == barDay and time_close >= orT + 900000
+bool   newOr   = not na(orT) and (na(orT[1]) or orT != orT[1])
+float  orMid   = (orH + orL) / 2
+
+var array<line>  orLn = array.new<line>()
+var array<label> orLb = array.new<label>()
+var array<box>   orBx = array.new<box>()
+var int          orDrawn = na
+if showOR and chartSec < 86400 and orToday and orT != nz(orDrawn)
+    orDrawn := orT
+    int    tEnd = orT + 390 * 60000   // 16:00 New York the same day
+    string when = fmtM(orT) + "–" + fmtM(orT + 900000) + " " + myPlace + " = 09:30–09:45 New York (" + str.format_time(orT, "EEE yyyy-MM-dd", NY) + ")"
+    orLn.push(line.new(orT, orH, tEnd, orH, xloc = xloc.bar_time, color = orCol, width = 2))
+    orLn.push(line.new(orT, orL, tEnd, orL, xloc = xloc.bar_time, color = orCol, width = 2))
+    orLb.push(label.new(tEnd, orH, "ORH " + px(orH), xloc = xloc.bar_time, style = label.style_label_left, color = color(na), textcolor = orCol, size = size.small, tooltip = "Opening range HIGH " + px(orH) + "\n" + when + "\nConfirmed at " + fmtM(orT + 900000) + " " + myPlace + "; never moved."))
+    orLb.push(label.new(tEnd, orL, "ORL " + px(orL), xloc = xloc.bar_time, style = label.style_label_left, color = color(na), textcolor = orCol, size = size.small, tooltip = "Opening range LOW " + px(orL) + "\n" + when + "\nConfirmed at " + fmtM(orT + 900000) + " " + myPlace + "; never moved."))
+    if showORMid
+        orLn.push(line.new(orT, orMid, tEnd, orMid, xloc = xloc.bar_time, color = color.new(orCol, 40), style = line.style_dotted))
+    if showORBox
+        orBx.push(box.new(orT, orH, orT + 900000, orL, xloc = xloc.bar_time, border_color = color.new(orCol, 55), bgcolor = color.new(orCol, 88)))
+    int keepLn = orDays * (showORMid ? 3 : 2)
+    while orLn.size() > keepLn
+        orLn.shift().delete()
+    while orLb.size() > orDays * 2
+        orLb.shift().delete()
+    while orBx.size() > orDays
+        orBx.shift().delete()
+
+// Developing range 09:30–09:45 New York (charts ≤ 15m; board and a dashed box only, never a level).
+bool      inOrWin = orLe15 and nyMin >= 570 and nyMin < 585
+var float devH    = na
+var float devL    = na
+var int   devT    = na
+if inOrWin
+    if not inOrWin[1] or na(devT) or time - devT >= 900000
+        devH := high
+        devL := low
+        devT := time
+    else
+        devH := math.max(devH, high)
+        devL := math.min(devL, low)
+var box devBox = na
+if barstate.islast
+    box.delete(devBox)
+    devBox := na
+    if showOR and inOrWin and not na(devT)
+        devBox := box.new(devT, devH, time + chartSec * 1000, devL, xloc = xloc.bar_time, border_color = color.new(orCol, 30), border_style = line.style_dashed, bgcolor = color.new(orCol, 92), text = "OR building · final at " + fmtM(devT + 900000), text_size = size.tiny, text_color = color.new(orCol, 20), text_halign = text.align_right, text_valign = text.align_top)
+plot(orToday ? orH : na, "ORH", color = orCol, display = display.price_scale + display.data_window)
+plot(orToday ? orL : na, "ORL", color = orCol, display = display.price_scale + display.data_window)
+
+// ═══════════════════════════════ V3: NEWS (companion code / manual) ═══════
+// Pine cannot read news sites or receive webhooks. News arrives as a code in the
+// input above, written by the companion (news/mnq_news.py) or typed by hand.
+// A bar uses the news score only if the code was generated BEFORE that bar
+// (no lookahead), on the same New York day, and not longer than the max age ago.
+var core.NewsPack np = core.parseNews(newsCode, timenow)
+float  manScore = newsManual == "Strong bullish" ? 70.0 : newsManual == "Bullish" ? 35.0 : newsManual == "Neutral" ? 0.0 : newsManual == "Bearish" ? -35.0 : newsManual == "Strong bearish" ? -70.0 : na
+bool   useMan   = not na(manScore)
+string todayNY  = str.format_time(nowT, "yyyy-MM-dd", NY)
+int    manFrom  = nyAt(nowT, 9, 15)
+bool   newsBar  = useMan ? barDay == todayNY and time >= manFrom : not na(np.score) and barDay == np.day and time >= np.gen and time <= np.gen + newsMaxAge * 60000
+float  newsS    = newsBar ? (useMan ? manScore : np.score) : na
+
+// High-impact release lockout for this bar: no new signal from lockBefore min before to lockAfter min after.
+lockName() =>
+    string nm = ""
+    if np.evs.size() > 0
+        for e in np.evs
+            if e.impact == "H" and time >= e.t - lockBefore * 60000 and time < e.t + lockAfter * 60000
+                nm := e.name + " at " + fmtM(e.t) + " " + myPlace
+    nm
+string newsLock = lockName()
+
+newsStatus() =>
+    string st = ""
+    if useMan
+        st := "MANUAL · " + newsManual + " (your read; used from " + fmtM(manFrom) + ")"
+    else if not np.ok
+        st := newsCode == "" ? "NO NEWS FEED · paste the companion code, or set a manual bias" : "CODE NOT READABLE" + (np.err == "" ? "" : " · " + np.err)
+    else if np.day != todayNY
+        st := "REJECTED · the code is for " + np.day + ", today is " + todayNY + " (New York)"
+    else
+        int age = int((nowT - np.gen) / 60000)
+        st := (age > newsMaxAge ? "EXPIRED" : age > 60 ? "aging" : "fresh") + " · made " + fmtM(np.gen) + " (" + fmtDur(nowT - np.gen) + " ago)" + (np.genTyped ? " · typed, no time: 09:15 NY assumed" : "") + (np.src == "" ? "" : " · " + np.src)
+    st
+newsOkNow() => useMan or (np.ok and np.day == todayNY and not na(np.gen) and nowT - np.gen <= newsMaxAge * 60000)
+
+evLine(core.NewsEv e) =>
+    string tm = fmtM(e.t) + " " + myPlace + " (" + fmtNY(e.t) + " NY)"
+    string fg = "f " + (e.forecast == "" ? "n/a" : e.forecast) + " · p " + (e.previous == "" ? "n/a" : e.previous)
+    string s  = ""
+    if nowT < e.t
+        s := "NEXT " + e.name + (e.impact == "H" ? " ⚠ high impact" : "") + " · " + tm + " · in " + fmtDur(e.t - nowT) + " · " + fg
+    else if e.actual == ""
+        s := "OUT " + e.name + " · " + tm + " · actual not in your code yet: refresh it · " + fg
+    else
+        s := "OUT " + e.name + " · " + tm + " · a " + e.actual + " vs " + fg + " → " + core.interpText(e.interp)
+    s
+// Board pick: the soonest upcoming event, else the latest released one.
+evPick() =>
+    core.NewsEv nx = na
+    core.NewsEv ls = na
+    if np.evs.size() > 0
+        for e in np.evs
+            if e.t > nowT and (na(nx) or e.t < nx.t)
+                nx := e
+            if e.t <= nowT and (na(ls) or e.t > ls.t)
+                ls := e
+    na(ls) ? nx : na(nx) ? ls : nowT - ls.t <= 30 * 60000 ? ls : nx
+evList() =>
+    string s = ""
+    if np.evs.size() > 0
+        for e in np.evs
+            s := s + (s == "" ? "" : "\n") + evLine(e) + (e.source == "" ? "" : " · " + e.source)
+    s == "" ? "No events in your code." : s
+
+var array<int> warned = array.new<int>()
+if alertNews and barstate.isrealtime and barstate.isconfirmed and np.evs.size() > 0
+    for e in np.evs
+        if e.impact == "H" and time_close >= e.t - warnMin * 60000 and time_close < e.t and not warned.includes(e.t)
+            warned.push(e.t)
+            alert("MNQ ⚠ " + e.name + " at " + fmtM(e.t) + " " + myPlace + " (" + fmtNY(e.t) + " New York), in " + fmtDur(e.t - time_close) + " · forecast " + (e.forecast == "" ? "n/a" : e.forecast) + " · previous " + (e.previous == "" ? "n/a" : e.previous) + " · expect volatility · no new signals from " + str.tostring(lockBefore) + " min before to " + str.tostring(lockAfter) + " min after", alert.freq_once_per_bar_close)
+if alertOR and barstate.isrealtime and barstate.isconfirmed
+    int t915 = nyAt(time, 9, 15)
+    if time_close >= t915 and time_close - chartSec * 1000 < t915
+        alert("MNQ · New York opens in 15 min: 09:30 NY = " + fmtM(nyAt(time, 9, 30)) + " " + myPlace + " · opening range " + fmtM(nyAt(time, 9, 30)) + "–" + fmtM(nyAt(time, 9, 45)) + " · daily news: " + newsStatus(), alert.freq_once_per_bar_close)
+    if newOr and orToday
+        alert("MNQ · Opening range complete: ORH " + px(orH) + " · ORL " + px(orL) + " · width " + fmtN(orH - orL) + " pt · breakouts tracked from " + fmtM(orT + 900000) + " " + myPlace, alert.freq_once_per_bar_close)
+
+// ═══════════════════════════════ V3: DAILY BIAS (-100..+100) ══════════════
+// news (capped at its weight) + live macro tape + MNQ move + VWAP + HTF structure.
+// Moves are measured from the 18:00 New York Globex open. Not a probability.
+var float yA  = na
+var float dA  = na
+var float smA = na
+var float ldA = na
+var float pxA = na
+if dayRoll
+    yA  := yldNow
+    dA  := dxyNow
+    smA := semiNow
+    ldA := leadNow
+    pxA := open
+else
+    yA  := na(yA) ? yldNow : yA
+    dA  := na(dA) ? dxyNow : dA
+    smA := na(smA) ? semiNow : smA
+    ldA := na(ldA) ? leadNow : ldA
+clamp1(float x) => na(x) ? 0.0 : math.max(-1.0, math.min(1.0, x))
+pctChg(float now, float anc) => na(now) or na(anc) or anc == 0 ? na : (now / anc - 1) * 100
+float  yBp     = na(yA) or na(yldNow) ? na : (yldNow - yA) * 100
+float  dxyPct  = pctChg(dxyNow, dA)
+float  smPct   = pctChg(semiNow, smA)
+float  ldPct   = pctChg(leadNow, ldA)
+float  nqPct   = pctChg(close, pxA)
+bool   macOn   = useMacro and chartSec < 86400
+float  cYld    = macOn ? -clamp1(yBp / yldFull) * wYld : 0.0
+float  cDxy    = macOn ? -clamp1(dxyPct / dxyFull) * wDxy : 0.0
+float  cSemi   = macOn ? clamp1(smPct / semiFull) * wSemi : 0.0
+float  cLead   = macOn ? clamp1(ldPct / semiFull) * wLead : 0.0
+float  cPx     = clamp1(nqPct / nqFull) * wPx
+float  cVw     = na(vwapV) ? 0.0 : (close > vwapV ? 1.0 : close < vwapV ? -1.0 : 0.0) * wVw
+float  cStr    = nz(B) * wStr
+float  cNews   = na(newsS) ? 0.0 : newsS / 100.0 * wNews
+float  dailyB  = math.max(-100.0, math.min(100.0, cNews + cYld + cDxy + cSemi + cLead + cPx + cVw + cStr))
+float  nmDen   = (na(newsS) ? 0.0 : float(wNews)) + (macOn ? float(wYld + wDxy + wSemi + wLead) : 0.0)
+int    nmScore = nmDen > 0 ? int(math.round((cNews + cYld + cDxy + cSemi + cLead) / nmDen * 100)) : 0
+bool   nmOk    = nmDen > 0 and (not na(newsS) or not na(yBp) or not na(dxyPct) or not na(smPct) or not na(ldPct))
+sgnF(float x, string f) => (x >= 0 ? "+" : "") + str.tostring(x, f)
+ptsTxt(string nm, float v) => nm + " " + (v >= 0 ? "+" : "") + str.tostring(v, "0")
+string biasParts = ptsTxt("news", cNews) + (na(newsS) ? " (none)" : "") + " · " + ptsTxt("10Y", cYld) + " (" + (na(yBp) ? "n/a" : sgnF(yBp, "0.0") + "bp") + ") · " + ptsTxt("DXY", cDxy) + " (" + (na(dxyPct) ? "n/a" : sgnF(dxyPct, "0.00") + "%") + ")\n" + ptsTxt("semis", cSemi) + " (" + (na(smPct) ? "n/a" : sgnF(smPct, "0.00") + "%") + ") · " + ptsTxt("leader", cLead) + " (" + (na(ldPct) ? "n/a" : sgnF(ldPct, "0.00") + "%") + ") · " + ptsTxt("MNQ", cPx) + " · " + ptsTxt("VWAP", cVw) + " · " + ptsTxt("HTF", cStr)
+plot(dailyB, "Daily bias (-100..+100)", display = display.data_window)
+
 // ═══════════════════════════════ SIGNALS (shared by v2 and legacy) ════════
 array<core.Sig> signalsNow = array.new<core.Sig>()   // signals of this bar (the strategy build reads it)
 
@@ -775,7 +1044,7 @@ var Board bd = Board.new()
 toSig(core.Setup s) =>
     core.Sig.new(id = s.id, model = 0, dir = s.dir, entry = s.entry, stop = s.stop, riskPts = s.riskPts, tp1 = s.tp1, tp2 = s.tp2, tp1Name = "1R", tp2Name = s.tp2Name, rr1 = 1.0, rr2 = s.riskPts > 0 ? math.abs(s.tp2 - s.entry) / s.riskPts : na, qty = s.qty, score = s.score, grade = 0, trendTag = s.trendTag, stopNote = "beyond the sweep extreme", scoreTxt = s.scoreTxt, reason = s.reason, bar = s.doneBar, t = s.doneTime)
 
-sigLabel(core.Sig s) => (s.dir == 1 ? "LONG " : "SHORT ") + (s.model == 1 ? "EARLY" : s.model == 2 ? "CONF" : s.model == 3 ? "CONT" : "v1") + (s.model > 0 ? " " + core.gradeText(s.grade) : "")
+sigLabel(core.Sig s) => (s.dir == 1 ? "LONG " : "SHORT ") + (s.tag == "ORFB" ? "OR-FB " : "") + (s.model == 1 ? "EARLY" : s.model == 2 ? "CONF" : s.model == 3 ? "CONT" : s.model == 4 ? (s.tag == "RETEST" ? "ORB retest" : "ORB") : "v1") + (s.model > 0 ? " " + core.gradeText(s.grade) : "")
 planText(core.Sig s) => "Entry " + px(s.entry) + " (market at the next open)\nStop " + px(s.stop) + " · risk " + fmtN(s.riskPts) + " pt\nTP1 " + px(s.tp1) + " (" + fmtN(s.rr1) + "R · " + s.tp1Name + ")\nTP2 " + px(s.tp2) + " (" + fmtN(s.rr2) + "R · " + s.tp2Name + ")\nSize " + str.tostring(s.qty) + " MNQ for $" + str.tostring(riskUsd) + " risk"
 
 drawSig(core.Sig s) =>
@@ -789,12 +1058,12 @@ drawSig(core.Sig s) =>
         line.new(bar_index, s.stop, x2, s.stop, color = color.new(#ff5252, 10))
         line.new(bar_index, s.tp1, x2, s.tp1, color = tpC, style = line.style_dotted)
         line.new(bar_index, s.tp2, x2, s.tp2, color = tpC, style = line.style_dashed)
-        label.new(bar_index, up ? low : high, sigLabel(s), style = up ? label.style_label_up : label.style_label_down, color = cg, textcolor = color.white, size = size.normal, tooltip = s.id + "\n" + planText(s) + "\n\n" + s.reason + "\n\n" + s.scoreTxt + "\n\nSignal at the close of the " + fmtT(s.t) + " bar (confirmed; it never moves).")
+        label.new(bar_index, up ? low : high, sigLabel(s), style = up ? label.style_label_up : label.style_label_down, color = cg, textcolor = color.white, size = size.normal, tooltip = s.id + "\n" + planText(s) + "\n\n" + s.reason + "\n\n" + s.scoreTxt + "\n\nSignal at the close of the " + fmtT(s.t) + " " + myPlace + " bar (confirmed; it never moves).")
     true
 
 alertSig(core.Sig s) =>
     if alertSignals
-        alert("MNQ " + sigLabel(s) + " | id=" + s.id + " | entry=" + px(s.entry) + " (market next bar) | stop=" + px(s.stop) + " | TP1=" + px(s.tp1) + " (" + fmtN(s.rr1) + "R) | TP2=" + px(s.tp2) + " (" + fmtN(s.rr2) + "R) | qty=" + str.tostring(s.qty) + " | score=" + str.tostring(s.score) + "/100 (not a probability) | bias=" + core.biasLabelText(biasLbl) + " (" + core.trendTagText(s.trendTag) + ") | flow estimated | confirmed bar close", alert.freq_once_per_bar_close)
+        alert("MNQ " + sigLabel(s) + " | id=" + s.id + " | entry=" + px(s.entry) + " (market next bar) | stop=" + px(s.stop) + " | TP1=" + px(s.tp1) + " (" + fmtN(s.rr1) + "R) | TP2=" + px(s.tp2) + " (" + fmtN(s.rr2) + "R) | qty=" + str.tostring(s.qty) + " | score=" + str.tostring(s.score) + "/100 (not a probability) | HTF bias=" + core.biasLabelText(biasLbl) + " (" + core.trendTagText(s.trendTag) + ") | daily bias=" + str.tostring(dailyB, "0") + " " + core.dailyLabel(dailyB) + " | news=" + (na(newsS) ? "none" : str.tostring(newsS, "0")) + " | " + str.format_time(s.t, "HH:mm", tz) + " " + myPlace + " | flow estimated | confirmed bar close", alert.freq_once_per_bar_close)
     true
 
 
@@ -880,11 +1149,14 @@ barAt2(int i) =>
     core.V2Bar.new(bi = bar_index - i, t = time[i], o = open[i], h = high[i], l = low[i], c = close[i], ph = high[i + 1], pl = low[i + 1], atr = atrPrev[i], sAtr = sAtr[i], swHi = swHi2[i], swHiBar = swHiBar2[i], swLo = swLo2[i], swLoBar = swLoBar2[i], dispUp = dispUp[i], dispDn = dispDn[i], bodyAtr = bodyAtr[i], fvgUp = fvgUp[i], fvgUpTop = low[i], fvgUpBot = high[i + 2], fvgUpMidDisp = dispUp[i + 1], fvgDn = fvgDn[i], fvgDnTop = low[i + 2], fvgDnBot = high[i], fvgDnMidDisp = dispDn[i + 1], bearFvgTop = bearTop[i + 1], bearFvgBot = bearBot[i + 1], bullFvgTop = bullTop[i + 1], bullFvgBot = bullBot[i + 1])
 
 v2Ctx(int d) =>
-    core.V2Ctx.new(h5State = h5.state, trendTag = core.trendTag(d, biasLbl), alignCode = alCode, vwap = vwapV, regime = regime, cvdAgree = (cumD - cumD[5]) * d > 0)
+    core.V2Ctx.new(h5State = h5.state, trendTag = core.trendTag(d, biasLbl), alignCode = alCode, vwap = vwapV, regime = regime, cvdAgree = (cumD - cumD[5]) * d > 0, newsMacro = nmScore, newsOk = nmOk)
 
-sigReason(core.Sig sg, core.Rev r, string zones) =>
+sigReason(core.Sig sg, core.Rev r, string zones, core.Orb ob) =>
     string tx = ""
-    if sg.model == 1
+    if sg.model == 4
+        string nm = sg.dir == 1 ? "ORH" : "ORL"
+        tx := "✓ opening range " + px(orL) + "–" + px(orH) + " (09:30–09:45 New York = " + fmtM(orT) + "–" + fmtM(orT + 900000) + " " + myPlace + ")\n" + (sg.tag == "RETEST" ? "✓ " + nm + " broken, then retested and held: " + (sg.dir == 1 ? "bullish" : "bearish") + " close back away from " + nm : "✓ " + nm + " breakout accepted: " + str.tostring(ob.nAcc) + " close(s) beyond " + nm + (ob.nAcc == 1 ? " on a strong breakout bar (early entry)" : "")) + "\n✓ entry within " + fmtN(orbMaxExt) + "×ATR of " + nm + " (not chasing)\n· daily bias " + str.tostring(dailyB, "0") + " " + core.dailyLabel(dailyB) + " · price action decides; news only adds or removes points"
+    else if sg.model == 1
         tx := "✓ " + r.gradeTxt + "\n✓ early reversal bar " + str.tostring(sg.bar - r.armBar) + " bar(s) after the reclaim\n· MSS not confirmed yet" + (na(r.mssLevel) ? "" : " (level " + px(r.mssLevel) + ")") + ": more risk"
     else if sg.model == 2
         tx := "✓ " + r.gradeTxt + "\n✓ MSS: close beyond " + px(r.mssLevel) + ", " + str.tostring(r.mssBar - r.sw.extremeBar) + " bars after the sweep\n" + (sg.bar == r.mssBar ? "✓ entry at the MSS close (body ≥ " + fmtN(momBody) + "×ATR)" : "✓ retest of the " + r.zoneName + " " + px(r.zoneBot) + "–" + px(r.zoneTop) + " with a " + (sg.dir == 1 ? "bullish" : "bearish") + " close")
@@ -899,11 +1171,13 @@ tradeOpen() =>
     o
 
 // Builds, scores and (when publish) publishes one v2 signal. Skips go to the board with their reason.
-trySig(int model, int dir, string id, float anchor, float altAnchor, string anchorName, core.Rev r, string zones, bool publish) =>
+trySig(int model, int dir, string id, float anchor, float altAnchor, string anchorName, core.Rev r, string zones, bool publish, core.Orb ob, string tag) =>
     core.Sig res = na
     string   why = ""
     if not inSigSess
         why := "outside signal hours"
+    else if newsLock != ""
+        why := "news lockout: " + newsLock + " (wait for price to confirm after the release)"
     else if oneAtATime and tradeOpen()
         why := "a trade is still open (" + bd.last.id + ")"
     else
@@ -912,13 +1186,23 @@ trySig(int model, int dir, string id, float anchor, float altAnchor, string anch
             why := w
         else
             float tb = sA > 0 ? math.abs(close - open) / sA : 0.0
-            [sc, stx] = core.scoreV2(sg, r, zones, tb, v2Ctx(dir), v2P)
+            sg.tag := model == 4 ? tag : model <= 2 and not na(r) and str.contains(r.sw.pools, "OR ") ? "ORFB" : ""
+            int    sc  = 0
+            string stx = ""
+            if model == 4
+                [a1, b1] = core.scoreOrb(sg, ob, sA > 0 ? (orH - orL) / sA : na, v2Ctx(dir), v2P)
+                sc  := a1
+                stx := b1
+            else
+                [a2, b2] = core.scoreV2(sg, r, zones, tb, v2Ctx(dir), v2P)
+                sc  := a2
+                stx := b2
             int g = core.gradeOf(sc, v2P)
             sg.score    := sc
             sg.grade    := g
             sg.scoreTxt := stx
             sg.trendTag := core.trendTag(dir, biasLbl)
-            sg.reason   := sigReason(sg, r, zones)
+            sg.reason   := sigReason(sg, r, zones, ob)
             if g < minGrade
                 why := "score " + str.tostring(sc) + " = " + (g == 0 ? "below grade B" : "grade " + core.gradeText(g)) + " (minimum " + minGradeIn + ")"
             else
@@ -996,7 +1280,7 @@ if v2 and execTf and barstate.isconfirmed and liqReady
                 bool want = ev == 1 ? useEarly : useConf
                 core.Sig got = na
                 if want
-                    [sg, why] = trySig(ev, d, (d == 1 ? "LONG-" : "SHORT-") + (ev == 1 ? "E-" : "C-") + r.id, r.sw.extreme, ev == 2 ? r.altStop : na, "sweep extreme", r, "", true)
+                    [sg, why] = trySig(ev, d, (d == 1 ? "LONG-" : "SHORT-") + (ev == 1 ? "E-" : "C-") + r.id, r.sw.extreme, ev == 2 ? r.altStop : na, "sweep extreme", r, "", true, na, "")
                     got := sg
                 if not na(got)
                     r.state   := 3
@@ -1021,12 +1305,40 @@ if v2 and execTf and barstate.isconfirmed and liqReady
         core.Cont c = d == 1 ? longC : shortC
         int ev = core.contStep(c, barAt2(0), v2P, d == 1 ? biasOkL : biasOkS, d == 1 ? touchVwL : touchVwS, d == 1 ? touchFvgL : touchFvgS, d == 1 ? tapLow : tapHigh, d == 1 ? pbDepthL : pbDepthS, vwapV, d == 1 ? h5.swingLow : h5.swingHigh, true)
         if ev == 1 and useCont
-            [sg, why] = trySig(3, d, (d == 1 ? "LONG-T-" : "SHORT-T-") + str.format_time(time, "yyMMdd-HHmm", "America/New_York"), c.pbExt, na, "pullback " + (d == 1 ? "low" : "high"), na, c.zones, true)
+            [sg, why] = trySig(3, d, (d == 1 ? "LONG-T-" : "SHORT-T-") + str.format_time(time, "yyMMdd-HHmm", "America/New_York"), c.pbExt, na, "pullback " + (d == 1 ? "low" : "high"), na, c.zones, true, na, "")
             if not na(sg)
                 c.lastSigBar := bar_index
                 c.touchBar   := na
                 c.pbExt      := na
                 c.zones      := ""
+
+// 4) ORB: ORH breakout long / ORL breakdown short (acceptance or retest), one entry per side per break.
+var core.Orb orbL = core.Orb.new(dir = 1)
+var core.Orb orbS = core.Orb.new(dir = -1)
+if newOr
+    orbL := core.Orb.new(dir = 1)
+    orbS := core.Orb.new(dir = -1)
+bool  inOrbWin = orToday and not na(time(timeframe.period, orbSess, "America/New_York"))
+float orbBuf   = orbBufAtr * sA
+float orbTol   = orbTolAtr * sA
+orbLvl(int d) => orToday ? (d == 1 ? orH : orL) : na
+orbTry(int d, core.Orb o, int ev, bool publish) =>
+    float  lvl = orbLvl(d)
+    string tg  = ev == 1 ? "ACCEPT" : "RETEST"
+    float  anc = ev == 1 ? o.baseExt : o.touchExt
+    float  alt = ev == 1 ? lvl : na
+    trySig(4, d, publish ? (d == 1 ? "LONG-ORB-" : "SHORT-ORB-") + str.format_time(time, "yyMMdd-HHmm", "America/New_York") : "forming", anc, alt, ev == 1 ? "breakout base" : "retest " + (d == 1 ? "low" : "high"), na, "", publish, o, tg)
+if v2 and execTf and barstate.isconfirmed and liqReady
+    for d in array.from(1, -1)
+        core.Orb o = d == 1 ? orbL : orbS
+        int ev = core.orbStep(o, barAt2(0), orbLvl(d), orbBuf, orbTol, orbCloses, orbMaxExt, orbExpiry, orbAttempts, inOrbWin, rvolNow, v2P, true)
+        if (ev == 1 or ev == 2) and useOrb
+            [sg, why] = orbTry(d, o, ev, true)
+            if not na(sg)
+                o.state  := 3
+                o.reason := "signalled " + sg.id
+            else if ev == 1
+                o.state := 2   // acceptance entry rejected: a retest may still qualify
 
 // Intrabar "forming" view: the same steps on COPIES of the state with the live bar.
 // Dashboard only: no marker, no alert, nothing stored. It confirms only if the bar closes that way.
@@ -1038,14 +1350,21 @@ if v2 and execTf and liqReady and barstate.isrealtime and not barstate.isconfirm
             core.Rev rc = r.copy()
             int ev = core.revStep(rc, barAt2(0), v2P, true)
             if (ev == 1 and useEarly) or (ev == 2 and useConf)
-                [sg, why] = trySig(ev, d, "forming", r.sw.extreme, ev == 2 ? rc.altStop : na, "sweep extreme", rc, "", false)
+                [sg, why] = trySig(ev, d, "forming", r.sw.extreme, ev == 2 ? rc.altStop : na, "sweep extreme", rc, "", false, na, "")
                 lt := devAdd(lt, sg, ev, d, why)
         core.Cont cs = d == 1 ? longC : shortC
         core.Cont cc = cs.copy()
         int ev2 = core.contStep(cc, barAt2(0), v2P, d == 1 ? biasOkL : biasOkS, d == 1 ? touchVwL : touchVwS, d == 1 ? touchFvgL : touchFvgS, false, d == 1 ? pbDepthL : pbDepthS, vwapV, d == 1 ? h5.swingLow : h5.swingHigh, true)
         if ev2 == 1 and useCont
-            [sg2, why2] = trySig(3, d, "forming", cc.pbExt, na, "pullback", na, cc.zones, false)
+            [sg2, why2] = trySig(3, d, "forming", cc.pbExt, na, "pullback", na, cc.zones, false, na, "")
             lt := devAdd(lt, sg2, 3, d, why2)
+        if useOrb
+            core.Orb os = d == 1 ? orbL : orbS
+            core.Orb oc = os.copy()
+            int ev3 = core.orbStep(oc, barAt2(0), orbLvl(d), orbBuf, orbTol, orbCloses, orbMaxExt, orbExpiry, orbAttempts, inOrbWin, rvolNow, v2P, true)
+            if ev3 == 1 or ev3 == 2
+                [sg3, why3] = orbTry(d, oc, ev3, false)
+                lt := devAdd(lt, sg3, 4, d, why3)
     bd.live := lt
 
 // Rolling flow (dashboard) and impact baseline: percentile first, then store (no lookahead). 1m only.
@@ -1133,7 +1452,7 @@ tablePos = switch tablePosIn
     => position.top_right
 
 bool detailed = boardMode == "Detailed"
-int  bRows    = viewMode ? 6 : detailed ? 11 : 8
+int  bRows    = viewMode ? 10 : detailed ? 17 : 13
 var table T = showTable ? table.new(tablePos, 2, bRows, bgcolor = color.new(#131722, 8), border_color = color.new(#2a2e39, 0), border_width = 1, frame_color = color.new(#434651, 0), frame_width = 1) : na
 
 cell(int c, int r, string txt, color tc = color.white, color bg = na, string tip = "") =>
@@ -1206,6 +1525,10 @@ readyText(int d) =>
         else
             a := "No sweep yet · nearest " + (d == 1 ? "low: " : "high: ") + nearTxt(d == 1 ? lowPools : highPools, true)
         a := a + "\n" + core.contWhy(c, d == 1 ? biasOkL : biasOkS, biasWhy(d), lastH, lastL, d == 1 ? pbDepthL : pbDepthS, sA, bar_index, v2P)
+        if useOrb
+            a := a + "\n" + core.orbWhy(d == 1 ? orbL : orbS, orbLvl(d), orbBuf, orbTol, orbCloses, inOrbWin, barstate.isconfirmed ? close : close[1], orbExpiry, bar_index)
+        if newsLock != ""
+            a := a + "\n⚠ news lockout: " + newsLock
         if oneAtATime and tradeOpen()
             a := a + "\n(a trade is open: new signals wait)"
     else
@@ -1217,7 +1540,8 @@ isReady(int d) =>
     if v2
         core.Rev  r = d == 1 ? longR : shortR
         core.Cont c = d == 1 ? longC : shortC
-        rdy := (not na(r) and (r.state == 2 or not r.earlyDone)) or ((d == 1 ? biasOkL : biasOkS) and not na(c.touchBar))
+        core.Orb  o = d == 1 ? orbL : orbS
+        rdy := (not na(r) and (r.state == 2 or not r.earlyDone)) or ((d == 1 ? biasOkL : biasOkS) and not na(c.touchBar)) or (useOrb and (o.state == 1 or o.state == 2))
     rdy
 
 readyTip(int d) =>
@@ -1228,38 +1552,88 @@ readyTip(int d) =>
             t := r.gradeTxt + "\n\n" + t
     t
 
+// Board sections (all times in my clock; sessions in New York time).
+timeRow() =>
+    int    tO   = nextOpen(nowT)
+    bool   tdy  = str.format_time(tO, "yyyy-MM-dd", NY) == todayNY
+    string day  = tdy ? "today" : str.format_time(tO, "EEE dd MMM", tz)
+    myPlace + " " + str.format_time(nowT, "HH:mm:ss", tz) + " (UTC" + offTxt(offUtc) + ") · New York " + str.format_time(nowT, "HH:mm", NY) + " · you are " + offTxt(offNy) + "\nNY " + day + ": pre-market " + fmtM(nyAt(tO, 4, 0)) + " · news check " + fmtM(nyAt(tO, 9, 15)) + " · OPEN " + fmtM(tO) + " · OR " + fmtM(tO) + "–" + fmtM(tO + 900000) + " · close " + fmtM(nyAt(tO, 16, 0))
+timeTip = "Clock: " + tz + " (setting 'My clock'). Sessions are New York time with US daylight saving; the conversion is recalculated on every update, so it follows both countries' clock changes. The clock moves with each price update (it stops when the market is closed). Pine does not know exchange holidays."
+
+newsRow() =>
+    string sc = useMan ? sgnF(manScore, "0") + " (manual)" : na(np.score) ? "no score" : sgnF(np.score, "0")
+    string hl = np.hl == "" ? "" : "\n" + (str.length(np.hl) > 70 ? str.substring(np.hl, 0, 70) + "…" : np.hl) + " · " + (np.hlSrc == "" ? "source n/a" : np.hlSrc) + (na(np.hlT) ? "" : " · " + fmtM(np.hlT))
+    "News " + sc + " · " + newsStatus() + hl
+newsTip() => "News reaches Pine only as a code (companion or typed). The score enters the daily bias capped at " + str.tostring(wNews) + " of 100 points; one headline never decides the bias.\nUsed on bars from the moment the code was made, for " + str.tostring(newsMaxAge) + " min, same New York day only." + (np.hl == "" ? "" : "\n\nLatest headline: " + np.hl + "\nSource: " + np.hlSrc + "\nPublished: " + fmtT(np.hlT) + " " + myPlace + "\n" + core.interpText(np.hlInterp))
+
+eventRow() =>
+    core.NewsEv e = evPick()
+    na(e) ? (np.ok ? "No events in your code for today." : "No calendar: the companion code lists today's releases with forecast and previous.") : evLine(e) + (e.source == "" ? "" : " · " + e.source)
+
+orRow() =>
+    string s = ""
+    if orToday
+        s := "ORH " + px(orH) + " (" + dist(orH) + ") · ORL " + px(orL) + " (" + dist(orL) + ")\nwidth " + fmtN(orH - orL) + " pt" + (na(sAtr) ? "" : " (" + fmtN((orH - orL) / nz(sAtr, atrPrev)) + "×ATR)") + " · complete " + fmtM(orT + 900000) + " · price " + (close > orH ? "ABOVE the range" : close < orL ? "BELOW the range" : "inside the range")
+    else if inOrWin and not na(devT)
+        s := "OR BUILDING " + fmtM(devT) + "–" + fmtM(devT + 900000) + " · so far H " + px(devH) + " · L " + px(devL) + " · final at " + fmtM(devT + 900000)
+    else
+        int tO = nextOpen(nowT)
+        s := "Next opening range " + fmtM(tO) + "–" + fmtM(tO + 900000) + " " + myPlace + (tO > nowT ? " (in " + fmtDur(tO - nowT) + ")" : "") + (not na(orT) and not na(orH) ? "\nlast: ORH " + px(orH) + " · ORL " + px(orL) + " (" + str.format_time(orT, "EEE dd MMM", tz) + ")" : "")
+    s
+
+mktRow() =>
+    string vw  = na(vwapV) ? "VWAP n/a" : (close >= vwapV ? "above" : "below") + " VWAP " + px(vwapV)
+    string tr  = "5M " + (h5.state == 1 ? "▲" : h5.state == -1 ? "▼" : "–") + " · " + (regime == 1 ? "trending ↑" : regime == -1 ? "trending ↓" : "ranging")
+    string vol = "RVOL " + fmtN(rvolNow) + (nz(rvolNow) >= 1.2 ? " ✓" : "") + " · est. CVD " + (cumD - cumD[5] > 0 ? "↑" : cumD - cumD[5] < 0 ? "↓" : "–")
+    string mss = "MSS " + (not na(longR) and longR.state == 2 ? "↑ ✓" : not na(shortR) and shortR.state == 2 ? "↓ ✓" : "none")
+    string fvg = "FVG " + (not na(bullTop) ? "bull " + px(bullBot) + "–" + px(bullTop) : "") + (not na(bullTop) and not na(bearTop) ? " · " : "") + (not na(bearTop) ? "bear " + px(bearBot) + "–" + px(bearTop) : "") + (na(bullTop) and na(bearTop) ? "none open" : "")
+    string lq  = liqReady ? "↑ " + nearTxt(highPools, false) + " · ↓ " + nearTxt(lowPools, false) : "levels warming up"
+    vw + " · " + tr + " · " + vol + "\n" + lq + "\n" + mss + " · " + fvg
+
 if not na(T) and barstate.isfirst
     table.merge_cells(T, 0, 0, 1, 0)
     if viewMode
-        table.merge_cells(T, 0, 5, 1, 5)
+        table.merge_cells(T, 0, 9, 1, 9)
 
 if not na(T) and barstate.islast
     bool   okAll = laViol == 0 and ibViol == 0
-    color  lc    = dirCol(biasLbl)
-    string vwTxt = na(vwapV) ? "VWAP n/a" : (close >= vwapV ? "above" : "below") + " VWAP " + px(vwapV)
-    string regTx = regime == 1 ? "Trending ↑" : regime == -1 ? "Trending ↓" : "Ranging"
+    color  dc0   = dailyB >= 20 ? bullCol : dailyB <= -20 ? bearCol : neuCol
     string warn  = (syminfo.root != "MNQ" ? " ⚠ not MNQ" : "") + (okAll ? "" : " ⚠ self-check failed")
+    string head  = "MNQ · DAILY BIAS " + sgnF(dailyB, "0") + " " + core.dailyLabel(dailyB) + " · HTF " + biasHead + warn
+    string hTip  = "Daily bias = " + biasParts + "\n(−100..+100; ±20 Bullish/Bearish, ±50 Strong. A summary of context, NOT a probability. Price action decides every entry.)"
+    color  nCol  = newsOkNow() ? color.new(color.white, 10) : color.new(color.orange, 10)
+    core.NewsEv ev0 = evPick()
+    bool   evHot = not na(ev0) and ev0.impact == "H" and ev0.t > nowT and ev0.t - nowT <= warnMin * 60000
     if viewMode
-        cell(0, 0, "MNQ · VIEW " + tfLabel + " · " + biasHead + warn, lc, color.new(lc, 80))
-        row(1, "HTF", tfShort("4H", ok4, h4, c4) + " · " + tfShort("1H", ok1, h1, c1) + " · " + tfShort("30M", ok30, h30, c30) + tfBasis, color.new(color.white, 15))
-        row(2, "MARKET", regTx + " · " + vwTxt, color.new(color.white, 15))
-        row(3, "LEVELS", liqReady ? "↑ " + nearTxt(highPools, false) + "\n↓ " + nearTxt(lowPools, false) : "warming up (waits for the first full CME day)", color.new(color.white, 15))
-        row(4, "N/A", naLevels(), neuCol, naLevelsTip)
-        cell(0, 5, viewNote, color.new(color.orange, 10))
+        cell(0, 0, head + " · VIEW " + tfLabel, dc0, color.new(dc0, 80), hTip)
+        row(1, "TIME", timeRow(), color.new(color.white, 15), timeTip)
+        row(2, "NEWS", newsRow(), nCol, newsTip())
+        row(3, "EVENT", eventRow(), evHot ? color.orange : color.new(color.white, 15), evList())
+        row(4, "NY OPEN", orRow(), orCol, "ORH / ORL = high / low of 09:30–09:45 New York, from the 15-minute bar: exact on every intraday timeframe.")
+        row(5, "HTF", tfShort("4H", ok4, h4, c4) + " · " + tfShort("1H", ok1, h1, c1) + " · " + tfShort("30M", ok30, h30, c30) + tfBasis, color.new(color.white, 15))
+        row(6, "MARKET", (na(vwapV) ? "VWAP n/a" : (close >= vwapV ? "above" : "below") + " VWAP " + px(vwapV)) + " · " + (regime == 1 ? "trending ↑" : regime == -1 ? "trending ↓" : "ranging"), color.new(color.white, 15))
+        row(7, "LEVELS", liqReady ? "↑ " + nearTxt(highPools, false) + "\n↓ " + nearTxt(lowPools, false) : "warming up (waits for the first full CME day)", color.new(color.white, 15))
+        row(8, "N/A", naLevels(), neuCol, naLevelsTip)
+        cell(0, 9, viewNote, color.new(color.orange, 10))
     else
-        string s5 = h5.state == 1 ? "▲" : h5.state == -1 ? "▼" : "–"
-        cell(0, 0, "MNQ · " + biasHead + " · 5M " + s5 + " · " + regTx + " · " + vwTxt + warn, lc, color.new(lc, 80), "HTF bias = 4H/1H/30M (information; it gates only CONTINUATION). 5M = 5-minute structure. Market state from the 1m efficiency ratio.")
+        cell(0, 0, head, dc0, color.new(dc0, 80), hTip)
+        row(1, "TIME", timeRow(), color.new(color.white, 15), timeTip)
+        row(2, "NEWS", newsRow(), nCol, newsTip())
+        row(3, "EVENT", (newsLock != "" ? "⛔ LOCKOUT " + newsLock + "\n" : "") + eventRow(), evHot or newsLock != "" ? color.orange : color.new(color.white, 15), evList())
+        row(4, "NY OPEN", orRow(), orCol, "ORH / ORL = high / low of 09:30–09:45 New York, from the 15-minute bar. Fixed from 09:45 New York; never moved.")
+        row(5, "MARKET", mktRow(), color.new(color.white, 15), "VWAP " + vwapMode + " · 5M structure · market state (efficiency ratio) · RVOL vs the same minute of past sessions · CVD is ESTIMATED from bars, not real delta.")
         for d in array.from(1, -1)
             bool rdy = isReady(d)
-            color dc = d == 1 ? bullCol : bearCol
-            row(d == 1 ? 1 : 2, (rdy ? "● " : "○ ") + (d == 1 ? "LONG" : "SHORT"), readyText(d), rdy ? dc : color.new(color.white, 25), readyTip(d))
-        row(3, "FORMING", bd.live == "" ? "nothing forming" : bd.live + "\n(intrabar · not a signal until the bar closes)", bd.live == "" ? neuCol : color.orange, "Recomputed on every tick of the live bar. No marker, no alert, nothing stored. Signals and alerts come only at the bar close.")
+            color dcl = d == 1 ? bullCol : bearCol
+            row(d == 1 ? 6 : 7, (rdy ? "● " : "○ ") + (d == 1 ? "LONG" : "SHORT"), readyText(d), rdy ? dcl : color.new(color.white, 25), readyTip(d))
+        row(8, "FORMING", bd.live == "" ? "nothing forming" : bd.live + "\n(developing · intrabar · not a signal until the bar closes)", bd.live == "" ? neuCol : color.orange, "Recomputed on every tick of the live bar. No marker, no alert, nothing stored. Signals and alerts come only at the bar close.")
         core.Sig ls = bd.last
-        row(4, "LAST", na(ls) ? "no signal yet" : sigLabel(ls) + " · " + str.tostring(ls.score) + "/100 · " + fmtT(ls.t) + " · " + core.sigStatusText(ls.status), na(ls) ? neuCol : dirCol(ls.dir), na(ls) ? "" : ls.id + "\n" + planText(ls) + "\n\n" + ls.reason + "\n\n" + ls.scoreTxt)
-        row(5, "PLAN", na(ls) ? "—" : "E " + px(ls.entry) + " · SL " + px(ls.stop) + " (" + fmtN(ls.riskPts) + " pt)\nTP1 " + px(ls.tp1) + " (" + fmtN(ls.rr1) + "R) · TP2 " + px(ls.tp2) + " (" + fmtN(ls.rr2) + "R) · " + str.tostring(ls.qty) + " MNQ", na(ls) ? neuCol : color.white)
-        row(6, "LEVELS", liqReady ? "↑ " + nearTxt(highPools, false) + "   ↓ " + nearTxt(lowPools, false) : "warming up (waits for the first full CME day)", color.new(color.white, 15), "Nearest unswept level each side (PDH/PDL, PWH/PWL, ONH/ONL, sessions, OR, EQH/EQL).")
-        row(7, "SKIPPED", bd.skip == "" ? "—" : fmtT(bd.skipT) + " · " + bd.skip, neuCol, "The last setup that was rejected, and exactly why.")
+        row(9, "SETUP", na(ls) ? "no signal yet" : sigLabel(ls) + " · " + str.tostring(ls.score) + "/100 · " + fmtT(ls.t) + " · " + core.sigStatusText(ls.status), na(ls) ? neuCol : dirCol(ls.dir), na(ls) ? "" : ls.id + "\n" + planText(ls) + "\n\n" + ls.reason + "\n\n" + ls.scoreTxt)
+        row(10, "PLAN", na(ls) ? "—" : "E " + px(ls.entry) + " · SL " + px(ls.stop) + " (" + fmtN(ls.riskPts) + " pt)\nTP1 " + px(ls.tp1) + " (" + fmtN(ls.rr1) + "R) · TP2 " + px(ls.tp2) + " (" + fmtN(ls.rr2) + "R) · " + str.tostring(ls.qty) + " MNQ", na(ls) ? neuCol : color.white, "Confirmed entry = signal at a bar close. EARLY = before structure confirms (more risk). Developing = the FORMING row. Invalidated setups are listed under SKIPPED.")
+        row(11, "WHY", na(ls) ? "—" : (str.length(ls.reason) > 160 ? str.substring(ls.reason, 0, 160) + "…" : ls.reason), na(ls) ? neuCol : color.new(color.white, 20), na(ls) ? "" : ls.reason)
+        row(12, "SKIPPED", bd.skip == "" ? "—" : fmtT(bd.skipT) + " · " + bd.skip, neuCol, "The last setup that was rejected or invalidated, and exactly why.")
         if detailed
-            row(8, "HTF", tfShort("4H", ok4, h4, c4) + " · " + tfShort("1H", ok1, h1, c1) + " · " + tfShort("30M", ok30, h30, c30) + " · B " + fmtS(B), color.new(color.white, 15), "4H " + biasTip(h4) + "\n\n1H " + biasTip(h1) + "\n\n30M " + biasTip(h30))
-            row(9, "FLOW", "est. " + core.flowSummary(rollF) + "\nATR " + fmtN(atrPrev) + " · session ATR " + fmtN(sA) + " · ER " + fmtN(erV) + " · RVOL " + fmtN(rvolNow), color.new(color.white, 15), "Flow is ESTIMATED from bar ranges (Tier C), not real bid/ask delta.")
-            row(10, "CHECKS", "No-lookahead " + (laViol == 0 ? "OK" : str.tostring(laViol) + " ✗") + " · intrabar " + (ibViol == 0 ? "OK" : str.tostring(ibViol) + " ✗") + " · RVOL " + str.tostring(rvolSamples) + "/" + str.tostring(rvolDays) + " sessions" + (liqReady ? "" : " · liquidity warming up") + " · score ≠ probability", okAll ? color.new(color.white, 40) : bearCol)
+            row(13, "BIAS PARTS", biasParts, color.new(color.white, 15), "Points of each part of the daily bias. Weights are inputs (group 'Daily bias').")
+            row(14, "HTF", tfShort("4H", ok4, h4, c4) + " · " + tfShort("1H", ok1, h1, c1) + " · " + tfShort("30M", ok30, h30, c30) + " · B " + fmtS(B), color.new(color.white, 15), "4H " + biasTip(h4) + "\n\n1H " + biasTip(h1) + "\n\n30M " + biasTip(h30))
+            row(15, "FLOW", "est. " + core.flowSummary(rollF) + "\nATR " + fmtN(atrPrev) + " · session ATR " + fmtN(sA) + " · ER " + fmtN(erV) + " · RVOL " + fmtN(rvolNow), color.new(color.white, 15), "Flow is ESTIMATED from bar ranges (Tier C), not real bid/ask delta.")
+            row(16, "CHECKS", "No-lookahead " + (laViol == 0 ? "OK" : str.tostring(laViol) + " ✗") + " · intrabar " + (ibViol == 0 ? "OK" : str.tostring(ibViol) + " ✗") + " · RVOL " + str.tostring(rvolSamples) + "/" + str.tostring(rvolDays) + " sessions" + (liqReady ? "" : " · liquidity warming up") + " · score ≠ probability", okAll ? color.new(color.white, 40) : bearCol)

@@ -1,0 +1,11 @@
+{
+  "_help": "Copy to manual.json to add or correct today's items. Times are New York (HH:MM). Leave a field empty if you do not know it: nothing is invented. EXAMPLE VALUES ONLY.",
+  "events": [
+    {"time_ny": "08:30", "name": "CPI m/m", "impact": "H", "actual": "", "forecast": "0.3%", "previous": "0.2%", "source": "your calendar"},
+    {"time_ny": "14:00", "name": "FOMC rate decision", "impact": "H", "actual": "", "forecast": "", "previous": "", "source": "your calendar"}
+  ],
+  "headlines": [
+    {"time_ny": "07:45", "title": "Example headline you read yourself", "source": "where you read it", "interp": 0}
+  ],
+  "score_adjust": 0
+}
