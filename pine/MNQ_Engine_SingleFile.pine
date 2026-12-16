@@ -1954,7 +1954,9 @@ bool   useCont    = input.bool(true, "CONTINUATION", group = G_ENG, inline = "md
 string minGradeIn = input.string("B", "Show signals graded at least", options = ["B", "A", "A+"], group = G_ENG, tooltip = "B = early or developing setup with more risk. A = good tradable setup. A+ = strongest confluence. Grades come from a weighted score (priors, not a win probability).")
 bool   sessFilter = input.bool(true, "Signal only inside these hours", group = G_ENG, inline = "ss")
 string sigSess    = input.session("0930-1600", "", group = G_ENG, inline = "ss", tooltip = "New York time. Setups still build outside the window; only the signal is held back.")
-bool   oneAtATime = input.bool(true, "One trade at a time", group = G_ENG, tooltip = "No new signal while the last one is open (until its stop, TP2 or time-out). The strategy trades the same way.")
+bool   oneAtATime = input.bool(true, "One trade at a time", group = G_ENG, tooltip = "No new signal while the last one is still open. When it counts as closed is set just below.")
+string freeAfter  = input.string("TP1 or stop (fast)", "Ready for the next entry after", options = ["TP1 or stop (fast)", "TP2, stop or break-even (whole trade)"], group = G_ENG, tooltip = "Fast: as soon as TP1 or the stop is hit, the trade is done for the engine. Its lines stop on the chart and the next setup can signal at once. Any runner you keep is yours to manage, with its stop at entry. Whole trade: the engine waits until TP2, the stop or the break-even stop.")
+bool   fastFree   = freeAfter == "TP1 or stop (fast)"
 int    maxTradeBars = input.int(60, "Open signal times out after N bars", minval = 5, maxval = 500, group = G_ENG)
 
 string G_V2S = "v2 · sweep & EARLY"
@@ -2015,7 +2017,7 @@ float  orbTolAtr   = input.float(0.20, "Retest / back-inside tolerance: x × ses
 int    orbCloses   = input.int(2, "Acceptance: closes beyond the level", minval = 1, maxval = 5, group = G_ORB, tooltip = "A strong breakout bar (body ≥ the MSS-momentum body, close in its outer quarter) counts at once: the early ORB entry.")
 float  orbMaxExt   = input.float(1.0, "No chasing: acceptance entry only within x × session ATR of the level", minval = 0.1, step = 0.1, group = G_ORB, tooltip = "Farther away, the setup waits for a retest of the level instead.")
 int    orbExpiry   = input.int(45, "Breakout setup expires after N bars", minval = 5, maxval = 300, group = G_ORB)
-int    orbAttempts = input.int(2, "Breakouts per side per day", minval = 1, maxval = 5, group = G_ORB)
+int    orbAttempts = input.int(3, "ORB entries per side per day", minval = 1, maxval = 6, group = G_ORB, tooltip = "Counts new breakouts and re-arms. When an ORB trade ends (TP or stop) while the level still holds, the side re-arms for a retest entry.")
 
 string G_NW = "News (companion code or manual)"
 string newsCode   = input.text_area("", "News code", group = G_NW, tooltip = "Paste the code the companion prints (news/mnq_news.py), or type one, e.g.\nday=2026-12-16|score=-20|ev=08:30~CPI m/m~H~~0.3%~0.2%\nTimes as HH:MM are New York. Pine cannot read news sites: this code is how news reaches the indicator. Nothing is invented: empty fields stay empty.")
@@ -2858,6 +2860,9 @@ type Board
     int      skipT
     string   live  = ""
 var Board bd = Board.new()
+var array<line> sigLines = array.new<line>()   // lines of the open signal; cut at the bar its trade ends
+// Open for the engine: running, or (whole-trade mode) TP1 hit with the runner still open.
+tradeOpen() => not na(bd.last) and (bd.last.status == 0 or (not fastFree and bd.last.status == 1))
 
 
 sigLabel(Sig s) => (s.dir == 1 ? "LONG " : "SHORT ") + (s.tag == "ORFB" ? "OR-FB " : "") + (s.model == 1 ? "EARLY" : s.model == 2 ? "CONF" : s.model == 3 ? "CONT" : s.model == 4 ? (s.tag == "RETEST" ? "ORB retest" : "ORB") : "v1") + (s.model > 0 ? " " + gradeText(s.grade) : "")
@@ -2870,10 +2875,13 @@ drawSig(Sig s) =>
         color cg  = s.grade == 3 or s.model == 0 ? c : s.grade == 2 ? color.new(c, 20) : color.new(c, 50)
         int   x2  = bar_index + 30
         color tpC = color.new(#4caf50, 10)
-        line.new(bar_index, s.entry, x2, s.entry, color = color.new(color.white, 20))
-        line.new(bar_index, s.stop, x2, s.stop, color = color.new(#ff5252, 10))
-        line.new(bar_index, s.tp1, x2, s.tp1, color = tpC, style = line.style_dotted)
-        line.new(bar_index, s.tp2, x2, s.tp2, color = tpC, style = line.style_dashed)
+        for ln in sigLines
+            ln.set_x2(math.min(ln.get_x2(), bar_index))   // the previous trade's lines end here
+        sigLines.clear()
+        sigLines.push(line.new(bar_index, s.entry, x2, s.entry, color = color.new(color.white, 20)))
+        sigLines.push(line.new(bar_index, s.stop, x2, s.stop, color = color.new(#ff5252, 10)))
+        sigLines.push(line.new(bar_index, s.tp1, x2, s.tp1, color = tpC, style = line.style_dotted))
+        sigLines.push(line.new(bar_index, s.tp2, x2, s.tp2, color = tpC, style = line.style_dashed))
         label.new(bar_index, up ? low : high, sigLabel(s), style = up ? label.style_label_up : label.style_label_down, color = cg, textcolor = color.white, size = size.normal, tooltip = s.id + "\n" + planText(s) + "\n\n" + s.reason + "\n\n" + s.scoreTxt + "\n\nSignal at the close of the " + fmtT(s.t) + " " + myPlace + " bar (confirmed; it never moves).")
     true
 
@@ -2923,7 +2931,6 @@ sigReason(Sig sg, Rev r, string zones, Orb ob) =>
     string tx = sg.model == 4 ? "✓ opening range " + px(orL) + "–" + px(orH) + " (09:30–09:45 New York = " + fmtM(orT) + "–" + fmtM(orT + 900000) + " " + myPlace + ")\n" + (sg.tag == "RETEST" ? "✓ " + nm + " broken, then retested and held: " + (sg.dir == 1 ? "bullish" : "bearish") + " close back away from " + nm : "✓ " + nm + " breakout accepted: " + str.tostring(ob.nAcc) + " close(s) beyond " + nm + (ob.nAcc == 1 ? " on a strong breakout bar (early entry)" : "")) + "\n✓ entry within " + fmtN(orbMaxExt) + "×ATR of " + nm + " (not chasing)\n· daily bias " + str.tostring(dailyB, "0") + " " + dailyLabel(dailyB) + " · price action decides; news only adds or removes points" : sg.model == 1 ? "✓ " + r.gradeTxt + "\n✓ early reversal bar " + str.tostring(sg.bar - r.armBar) + " bar(s) after the reclaim\n· MSS not confirmed yet" + (na(r.mssLevel) ? "" : " (level " + px(r.mssLevel) + ")") + ": more risk" : sg.model == 2 ? "✓ " + r.gradeTxt + "\n✓ MSS: close beyond " + px(r.mssLevel) + ", " + str.tostring(r.mssBar - r.sw.extremeBar) + " bars after the sweep\n" + (sg.bar == r.mssBar ? "✓ entry at the MSS close (body ≥ " + fmtN(momBody) + "×ATR)" : "✓ retest of the " + r.zoneName + " " + px(r.zoneBot) + "–" + px(r.zoneTop) + " with a " + (sg.dir == 1 ? "bullish" : "bearish") + " close") : "✓ trend: 5M structure " + (sg.dir == 1 ? "bullish" : "bearish") + ", HTF not opposite, close " + (sg.dir == 1 ? "above" : "below") + " VWAP\n✓ pullback into " + zones + "\n✓ resumption: close beyond the previous bar's " + (sg.dir == 1 ? "high" : "low")
     tx + "\n✓ stop " + sg.stopNote + "\n✓ room: TP1 " + fmtN(sg.rr1) + "R (" + sg.tp1Name + "), TP2 " + fmtN(sg.rr2) + "R (" + sg.tp2Name + ")"
 
-tradeOpen() => not na(bd.last) and (bd.last.status == 0 or bd.last.status == 1)
 
 // Builds, scores and (when publish) publishes one v2 signal. Skips go to the board with their reason.
 trySig(int model, int dir, string id, float anchor, float altAnchor, string anchorName, Rev r, string zones, bool publish, Orb ob, string tag) =>
@@ -2982,7 +2989,17 @@ devAdd(string lt, Sig sg, int model, int d, string why) =>
 if execTf and barstate.isconfirmed
     bd.live := ""
     if not na(bd.last)
+        bool wasOpen = tradeOpen()
         sigTrack(bd.last, high, low, bar_index, maxTradeBars)
+        // The trade just ended for the engine (TP / stop / time-out): cut its lines, mark the result, move on.
+        if wasOpen and not tradeOpen()
+            for ln in sigLines
+                ln.set_x2(bar_index)
+            sigLines.clear()
+            if showSignals
+                int  st  = bd.last.status
+                bool win = st == 1 or st == 2
+                label.new(bar_index, bd.last.dir == 1 ? high : low, (win ? "✓ " : st == 3 ? "⌛ " : "✗ ") + sigStatusText(st) + " → ready", style = bd.last.dir == 1 ? label.style_label_down : label.style_label_up, color = color.new(win ? #4caf50 : st == 3 ? neuCol : #ff5252, 25), textcolor = color.white, size = size.tiny, tooltip = bd.last.id + " ended at the close of the " + fmtT(time) + " bar. The engine is ready for the next entry.")
 
 // Every entry request of this bar goes through ONE trySig call (the loop below). TradingView counts
 // a function's whole body at each place it is called, and a script must stay under its token limit.
@@ -3073,6 +3090,14 @@ reqOrb(Orb o, int d, int ev, bool pub) => Req.new(model = 4, dir = d, id = pub ?
 if v2 and execTf and barstate.isconfirmed and liqReady
     for d in array.from(1, -1)
         Orb o = d == 1 ? orbL : orbS
+        // Its ORB trade ended (TP or stop): re-arm this side for a retest of the level instead of "done for the day".
+        bool reArm = o.state == 3 and not na(bd.last) and o.reason == "signalled " + bd.last.id and not tradeOpen() and o.attempts < orbAttempts and inOrbWin
+        o.state    := reArm ? 2 : o.state
+        o.breakBar := reArm ? bar_index : o.breakBar
+        o.touchBar := reArm ? na : o.touchBar
+        o.touchExt := reArm ? na : o.touchExt
+        o.attempts += reArm ? 1 : 0
+        o.reason   := reArm ? "" : o.reason
         int ev = orbStep(o, barAt2(0), orbLvl(d), orbBuf, orbTol, orbCloses, orbMaxExt, orbExpiry, orbAttempts, inOrbWin, rvolNow, v2P, true)
         if (ev == 1 or ev == 2) and useOrb
             reqs.push(reqOrb(o, d, ev, true))
@@ -3357,8 +3382,9 @@ if not na(T) and barstate.islast
             addRow((rdy ? "● " : "○ ") + (d == 1 ? "LONG" : "SHORT"), readyText(d), rdy ? dcl : color.new(color.white, 25), readyTip(d))
         addRow("FORMING", bd.live == "" ? "nothing forming" : bd.live + "\n(developing · intrabar · not a signal until the bar closes)", bd.live == "" ? neuCol : color.orange, "Recomputed on every tick of the live bar. No marker, no alert, nothing stored. Signals and alerts come only at the bar close.")
         Sig ls = bd.last
-        addRow("SETUP", na(ls) ? "no signal yet" : sigLabel(ls) + " · " + str.tostring(ls.score) + "/100 · " + fmtT(ls.t) + " · " + sigStatusText(ls.status), na(ls) ? neuCol : dirCol(ls.dir), na(ls) ? "" : ls.id + "\n" + planText(ls) + "\n\n" + ls.reason + "\n\n" + ls.scoreTxt)
-        addRow("PLAN", na(ls) ? "—" : "E " + px(ls.entry) + " · SL " + px(ls.stop) + " (" + fmtN(ls.riskPts) + " pt)\nTP1 " + px(ls.tp1) + " (" + fmtN(ls.rr1) + "R) · TP2 " + px(ls.tp2) + " (" + fmtN(ls.rr2) + "R) · " + str.tostring(ls.qty) + " MNQ", na(ls) ? neuCol : color.white, "Confirmed entry = signal at a bar close. EARLY = before structure confirms (more risk). Developing = the FORMING row. Invalidated setups are listed under SKIPPED.")
+        bool lsOpen = tradeOpen()
+        addRow("SETUP", na(ls) ? "no signal yet" : (lsOpen ? "" : "LAST ") + sigLabel(ls) + " · " + str.tostring(ls.score) + "/100 · " + fmtT(ls.t) + " · " + sigStatusText(ls.status), na(ls) ? neuCol : dirCol(ls.dir), na(ls) ? "" : ls.id + "\n" + planText(ls) + "\n\n" + ls.reason + "\n\n" + ls.scoreTxt)
+        addRow("PLAN", na(ls) ? "—" : not lsOpen ? "closed · ready for the next entry" : "E " + px(ls.entry) + " · SL " + px(ls.stop) + " (" + fmtN(ls.riskPts) + " pt)\nTP1 " + px(ls.tp1) + " (" + fmtN(ls.rr1) + "R) · TP2 " + px(ls.tp2) + " (" + fmtN(ls.rr2) + "R) · " + str.tostring(ls.qty) + " MNQ", na(ls) or not lsOpen ? neuCol : color.white, "Confirmed entry = signal at a bar close. EARLY = before structure confirms (more risk). Developing = the FORMING row. Invalidated setups are listed under SKIPPED.")
         addRow("WHY", na(ls) ? "—" : (str.length(ls.reason) > 160 ? str.substring(ls.reason, 0, 160) + "…" : ls.reason), na(ls) ? neuCol : color.new(color.white, 20), na(ls) ? "" : ls.reason)
         addRow("SKIPPED", bd.skip == "" ? "—" : fmtT(bd.skipT) + " · " + bd.skip, neuCol, "The last setup that was rejected or invalidated, and exactly why.")
         if detailed
