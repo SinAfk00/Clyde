@@ -1869,6 +1869,7 @@ string sigSess    = input.session("0930-1600", "", group = G_ENG, inline = "ss",
 bool   oneAtATime = input.bool(true, "One trade at a time", group = G_ENG, tooltip = "No new signal while the last one is still open. When it counts as closed is set just below.")
 string freeAfter  = input.string("TP1 or stop (fast)", "Ready for the next entry after", options = ["TP1 or stop (fast)", "TP2, stop or break-even (whole trade)"], group = G_ENG, tooltip = "Fast: as soon as TP1 or the stop is hit, the trade is done for the engine. Its lines stop on the chart and the next setup can signal at once. Any runner you keep is yours to manage, with its stop at entry. Whole trade: the engine waits until TP2, the stop or the break-even stop.")
 bool   fastFree   = freeAfter == "TP1 or stop (fast)"
+string entryStyle = input.string("Balanced", "Entry style", options = ["Balanced", "Active (more entries)"], group = G_ENG, tooltip = "Active scales these down to 65%: the EARLY bar body, the MSS momentum body, the continuation pullback depth and resumption body, and the room needed to the nearest opposing pool (1.5R becomes about 1R). The EARLY window gets 2 more bars. More signals, smaller moves, more noise: compare both in the strategy.")
 int    maxTradeBars = input.int(60, "Open signal times out after N bars", minval = 5, maxval = 500, group = G_ENG)
 
 string G_V2S = "v2 · sweep & EARLY"
@@ -2073,13 +2074,15 @@ bool   alertValid  = input.bool(false, "alert() on valid sweeps (info, not an en
 string G_DS = "Display: setups & alerts"
 bool   showSignals  = input.bool(true, "Show signals with entry / stop / targets", group = G_DS)
 bool   showZones    = input.bool(true, "Show armed FVG zones", group = G_DS)
+bool   showSkips    = input.bool(true, "Mark skipped / ended setups on the chart (✗, tap for the reason)", group = G_DS)
 bool   alertSignals = input.bool(true, "alert() on signals (create one alert: Any alert() function call)", group = G_DS)
 
 string G_X = "Exit test"
 string bndTf      = input.string("Off", "Show HTF bar boundaries", options = ["Off", "4H", "1H", "30M"], group = G_X)
 bool   logUpdates = input.bool(false, "Lookahead self-check (writes to Pine Logs only if a violation is found)", group = G_X)
 
-var V2Params v2P = V2Params.new(strongDepth = v2StrongDepth, maxDepth = v2MaxDepth, strongReclaim = v2StrongRecl, maxReclaim = v2MaxRecl, wickMin = wickMin, earlyWindow = earlyWindow, earlyBody = earlyBody, earlyWick = earlyWick, earlyPenalty = earlyPenalty, mssWindow = mssWindow, momBody = momBody, retestExpiry = retestExpiry, fvgMinTicks = fvgMinTicks, fvgMinAtr = fvgMinAtr, stopTicks = stopTicks, stopAtr = stopAtr, minRAtr = v2MinRAtr, maxRAtr = maxRAtr, tp1R = tp1R, tp2R = tp2R, minRoomR = minRoomR, pointValue = pointValue, riskUsd = riskUsd, maxQty = maxQty, scoreB = scoreB, scoreA = scoreA, scoreAp = scoreAp, pbMinAtr = pbMinAtr, contBody = contBody, pbWindow = pbWindow, contCooldown = contCooldown)
+float act = entryStyle == "Active (more entries)" ? 0.65 : 1.0
+var V2Params v2P = V2Params.new(strongDepth = v2StrongDepth, maxDepth = v2MaxDepth, strongReclaim = v2StrongRecl, maxReclaim = v2MaxRecl, wickMin = wickMin, earlyWindow = earlyWindow + (act < 1 ? 2 : 0), earlyBody = earlyBody * act, earlyWick = earlyWick, earlyPenalty = earlyPenalty, mssWindow = mssWindow, momBody = momBody * act, retestExpiry = retestExpiry, fvgMinTicks = fvgMinTicks, fvgMinAtr = fvgMinAtr, stopTicks = stopTicks, stopAtr = stopAtr, minRAtr = v2MinRAtr, maxRAtr = maxRAtr, tp1R = tp1R, tp2R = tp2R, minRoomR = minRoomR * act, pointValue = pointValue, riskUsd = riskUsd, maxQty = maxQty, scoreB = scoreB, scoreA = scoreA, scoreAp = scoreAp, pbMinAtr = pbMinAtr * act, contBody = contBody * act, pbWindow = pbWindow, contCooldown = contCooldown)
 
 // ═══════════════════════════════ CHART GUARD ══════════════════════════════
 // 1m chart: full engine. Above 1m: view-only mode (HTF bias + liquidity levels).
@@ -2645,6 +2648,17 @@ type Board
     int      skipT
     string   live  = ""
 var Board bd = Board.new()
+var array<string> skipLog = array.new<string>()   // last skipped / ended setups (board tooltip)
+// Records why a setup did not become a signal: board row, log, and a small ✗ on the chart (tap it for the reason).
+noteSkip(string txt, int d) =>
+    bd.skip  := txt
+    bd.skipT := time
+    skipLog.push(fmtT(time) + " · " + txt)
+    if skipLog.size() > 8
+        skipLog.shift()
+    if showSkips and execTf
+        label.new(bar_index, d == 1 ? low : high, "✗", style = d == 1 ? label.style_label_up : label.style_label_down, color = color.new(neuCol, 60), textcolor = color.white, size = size.tiny, tooltip = txt)
+    true
 var array<line> sigLines = array.new<line>()   // lines of the open signal; cut at the bar its trade ends
 // Open for the engine: running, or (whole-trade mode) TP1 hit with the runner still open.
 tradeOpen() => not na(bd.last) and (bd.last.status == 0 or (not fastFree and bd.last.status == 1))
@@ -2705,7 +2719,7 @@ v2Ctx(int d) =>
 
 sigReason(Sig sg, Rev r, string zones, Orb ob) =>
     string nm = sg.dir == 1 ? "ORH" : "ORL"
-    string tx = sg.model == 4 ? "✓ opening range " + px(orL) + "–" + px(orH) + " (09:30–09:45 New York = " + fmtM(orT) + "–" + fmtM(orT + 900000) + " " + myPlace + ")\n" + (sg.tag == "RETEST" ? "✓ " + nm + " broken, then retested and held: " + (sg.dir == 1 ? "bullish" : "bearish") + " close back away from " + nm : "✓ " + nm + " breakout accepted: " + str.tostring(ob.nAcc) + " close(s) beyond " + nm + (ob.nAcc == 1 ? " on a strong breakout bar (early entry)" : "")) + "\n✓ entry within " + fmtN(orbMaxExt) + "×ATR of " + nm + " (not chasing)\n· daily bias " + str.tostring(dailyB, "0") + " " + dailyLabel(dailyB) + " · price action decides; news only adds or removes points" : sg.model == 1 ? "✓ " + r.gradeTxt + "\n✓ early reversal bar " + str.tostring(sg.bar - r.armBar) + " bar(s) after the reclaim\n· MSS not confirmed yet" + (na(r.mssLevel) ? "" : " (level " + px(r.mssLevel) + ")") + ": more risk" : sg.model == 2 ? "✓ " + r.gradeTxt + "\n✓ MSS: close beyond " + px(r.mssLevel) + ", " + str.tostring(r.mssBar - r.sw.extremeBar) + " bars after the sweep\n" + (sg.bar == r.mssBar ? "✓ entry at the MSS close (body ≥ " + fmtN(momBody) + "×ATR)" : "✓ retest of the " + r.zoneName + " " + px(r.zoneBot) + "–" + px(r.zoneTop) + " with a " + (sg.dir == 1 ? "bullish" : "bearish") + " close") : "✓ trend: 5M structure " + (sg.dir == 1 ? "bullish" : "bearish") + ", HTF not opposite, close " + (sg.dir == 1 ? "above" : "below") + " VWAP\n✓ pullback into " + zones + "\n✓ resumption: close beyond the previous bar's " + (sg.dir == 1 ? "high" : "low")
+    string tx = sg.model == 4 ? "✓ opening range " + px(orL) + "–" + px(orH) + " (09:30–09:45 New York = " + fmtM(orT) + "–" + fmtM(orT + 900000) + " " + myPlace + ")\n" + (sg.tag == "RETEST" ? "✓ " + nm + " broken, then retested and held: " + (sg.dir == 1 ? "bullish" : "bearish") + " close back away from " + nm : "✓ " + nm + " breakout accepted: " + str.tostring(ob.nAcc) + " close(s) beyond " + nm + (ob.nAcc == 1 ? " on a strong breakout bar (early entry)" : "")) + "\n✓ entry within " + fmtN(orbMaxExt) + "×ATR of " + nm + " (not chasing)\n· daily bias " + str.tostring(dailyB, "0") + " " + dailyLabel(dailyB) + " · price action decides; news only adds or removes points" : sg.model == 1 ? "✓ " + r.gradeTxt + "\n✓ early reversal bar " + str.tostring(sg.bar - r.armBar) + " bar(s) after the reclaim\n· MSS not confirmed yet" + (na(r.mssLevel) ? "" : " (level " + px(r.mssLevel) + ")") + ": more risk" : sg.model == 2 ? "✓ " + r.gradeTxt + "\n✓ MSS: close beyond " + px(r.mssLevel) + ", " + str.tostring(r.mssBar - r.sw.extremeBar) + " bars after the sweep\n" + (sg.bar == r.mssBar ? "✓ entry at the MSS close (body ≥ " + fmtN(v2P.momBody) + "×ATR)" : "✓ retest of the " + r.zoneName + " " + px(r.zoneBot) + "–" + px(r.zoneTop) + " with a " + (sg.dir == 1 ? "bullish" : "bearish") + " close") : "✓ trend: 5M structure " + (sg.dir == 1 ? "bullish" : "bearish") + ", HTF not opposite, close " + (sg.dir == 1 ? "above" : "below") + " VWAP\n✓ pullback into " + zones + "\n✓ resumption: close beyond the previous bar's " + (sg.dir == 1 ? "high" : "low")
     tx + "\n✓ stop " + sg.stopNote + "\n✓ room: TP1 " + fmtN(sg.rr1) + "R (" + sg.tp1Name + "), TP2 " + fmtN(sg.rr2) + "R (" + sg.tp2Name + ")"
 
 
@@ -2738,8 +2752,7 @@ trySig(int model, int dir, string id, float anchor, float altAnchor, string anch
             why := g < minGrade ? "score " + str.tostring(sc) + " = " + (g == 0 ? "below grade B" : "grade " + gradeText(g)) + " (minimum " + minGradeIn + ")" : ""
             res := g >= minGrade ? sg : res
     if publish and na(res)
-        bd.skip  := (dir == 1 ? "LONG " : "SHORT ") + modelText(model) + " skipped: " + why
-        bd.skipT := time
+        noteSkip((dir == 1 ? "LONG " : "SHORT ") + modelText(model) + " skipped: " + why, dir)
     if publish and not na(res)
         bd.last := res
         signalsNow.push(res)
@@ -2823,8 +2836,7 @@ if v2 and execTf and barstate.isconfirmed and liqReady
                     revStep(r, barAt2(i), v2P, false)   // does nothing once the setup has ended
             Rev old = e.dir == 1 ? longR : shortR
             if not na(old) and old.state == 2
-                bd.skip  := (e.dir == 1 ? "LONG" : "SHORT") + " sweep " + e.pools + " not used: the earlier setup already has an MSS and is waiting for its retest"
-                bd.skipT := time
+                noteSkip((e.dir == 1 ? "LONG" : "SHORT") + " sweep " + e.pools + " not used: the earlier setup already has an MSS and is waiting for its retest", e.dir)
             else
                 if not na(old)
                     old.state  := -1
@@ -2833,8 +2845,7 @@ if v2 and execTf and barstate.isconfirmed and liqReady
                 longR  := e.dir == 1 ? r : longR
                 shortR := e.dir == -1 ? r : shortR
         else
-            bd.skip  := (e.dir == 1 ? "LONG" : "SHORT") + " not traded: " + gt
-            bd.skipT := time
+            noteSkip((e.dir == 1 ? "LONG" : "SHORT") + " sweep not traded: " + gt, e.dir)
 
     // 2) EARLY and CONFIRMED triggers on this bar
     for d in array.from(1, -1)
@@ -2911,8 +2922,8 @@ if v2 and execTf and barstate.isconfirmed and liqReady
         if not na(r)
             revZone(r)
             bool ended = r.state == -1
-            bd.skip  := ended ? (d == 1 ? "LONG" : "SHORT") + " setup ended: " + r.reason : bd.skip
-            bd.skipT := ended ? time : bd.skipT
+            if ended
+                noteSkip((d == 1 ? "LONG" : "SHORT") + " setup ended: " + r.reason, d)
             longR  := d == 1 and (ended or r.state == 3) ? na : longR
             shortR := d == -1 and (ended or r.state == 3) ? na : shortR
 
