@@ -2675,6 +2675,7 @@ bool   orToday = not na(orT) and not na(orH) and str.format_time(orT, "yyyy-MM-d
 bool   newOr   = not na(orT) and (na(orT[1]) or orT != orT[1])
 float  orMid   = (orH + orL) / 2
 
+// @@ind-only begin (display only: left out of the strategy build, which must stay under the token limit)
 var array<line>  orLn = array.new<line>()
 var array<label> orLb = array.new<label>()
 var array<box>   orBx = array.new<box>()
@@ -2720,6 +2721,7 @@ if barstate.islast
         devBox := box.new(devT, devH, time + chartSec * 1000, devL, xloc = xloc.bar_time, border_color = color.new(orCol, 30), border_style = line.style_dashed, bgcolor = color.new(orCol, 92), text = "OR building · final at " + fmtM(devT + 900000), text_size = size.tiny, text_color = color.new(orCol, 20), text_halign = text.align_right, text_valign = text.align_top)
 plot(orToday ? orH : na, "ORH", color = orCol, display = display.price_scale + display.data_window)
 plot(orToday ? orL : na, "ORL", color = orCol, display = display.price_scale + display.data_window)
+// @@ind-only end
 
 // ═══════════════════════════════ V3: NEWS (companion code / manual) ═══════
 // Pine cannot read news sites or receive webhooks. News arrives as a code in the
@@ -2787,6 +2789,7 @@ evList() =>
             s := s + (s == "" ? "" : "\n") + evLine(e) + (e.source == "" ? "" : " · " + e.source)
     s == "" ? "No events in your code." : s
 
+// @@ind-only begin (display only: left out of the strategy build, which must stay under the token limit)
 var array<int> warned = array.new<int>()
 if alertNews and barstate.isrealtime and barstate.isconfirmed and np.evs.size() > 0
     for e in np.evs
@@ -2799,6 +2802,7 @@ if alertOR and barstate.isrealtime and barstate.isconfirmed
         alert("MNQ · New York opens in 15 min: 09:30 NY = " + fmtM(nyAt(time, 9, 30)) + " " + myPlace + " · opening range " + fmtM(nyAt(time, 9, 30)) + "–" + fmtM(nyAt(time, 9, 45)) + " · daily news: " + newsStatus(), alert.freq_once_per_bar_close)
     if newOr and orToday
         alert("MNQ · Opening range complete: ORH " + px(orH) + " · ORL " + px(orL) + " · width " + fmtN(orH - orL) + " pt · breakouts tracked from " + fmtM(orT + 900000) + " " + myPlace, alert.freq_once_per_bar_close)
+// @@ind-only end
 
 // ═══════════════════════════════ V3: DAILY BIAS (-100..+100) ══════════════
 // news (capped at its weight) + live macro tape + MNQ move + VWAP + HTF structure.
@@ -3076,6 +3080,7 @@ if v2 and execTf and barstate.isconfirmed and liqReady
 // Intrabar "forming" view: the same steps on COPIES of the state with the live bar.
 // Dashboard only: no marker, no alert, nothing stored. It confirms only if the bar closes that way.
 bool formingNow = v2 and execTf and liqReady and barstate.isrealtime and not barstate.isconfirmed
+// @@ind-only begin (display only: left out of the strategy build, which must stay under the token limit)
 if formingNow
     for d in array.from(1, -1)
         Rev r = d == 1 ? longR : shortR
@@ -3094,6 +3099,7 @@ if formingNow
         int ev3 = orbStep(oc, barAt2(0), orbLvl(d), orbBuf, orbTol, orbCloses, orbMaxExt, orbExpiry, orbAttempts, inOrbWin, rvolNow, v2P, true)
         if (ev3 == 1 or ev3 == 2) and useOrb
             reqs.push(reqOrb(oc, d, ev3, false))
+// @@ind-only end
 
 // The single trySig call: requests in order (reversals, continuation, ORB), so "one trade at a time" sees earlier ones.
 string lt = ""
@@ -3134,6 +3140,7 @@ if execTf and barstate.isconfirmed
     rollF := rf
     impactInsert(impB, bucket, rf.impact)
 
+// @@ind-only begin (display only: left out of the strategy build, which must stay under the token limit)
 // ═══════════════════════════════ POOL DRAWING (last bar only) ═════════════
 var array<line>  poolLines  = array.new<line>()
 var array<label> poolLabels = array.new<label>()
@@ -3361,3 +3368,4 @@ if not na(T) and barstate.islast
             addRow("CHECKS", "No-lookahead " + (laViol == 0 ? "OK" : str.tostring(laViol) + " ✗") + " · intrabar " + (ibViol == 0 ? "OK" : str.tostring(ibViol) + " ✗") + " · RVOL " + str.tostring(rvolSamples) + "/" + str.tostring(rvolDays) + " sessions" + (liqReady ? "" : " · liquidity warming up") + " · score ≠ probability", okAll ? color.new(color.white, 40) : bearCol, "")
     for [k, nm] in rowN
         row(k + 1, nm, rowT.get(k), rowC.get(k), rowP.get(k))
+// @@ind-only end
