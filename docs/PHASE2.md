@@ -31,6 +31,9 @@ Files:
 **One interpretation choice (an input).** Contradiction only counts swings formed *after* the last BOS (default on). Turn it off to compare the last two swings even when they came before the BOS. Then every fresh CHoCH starts at s = 0 until a new swing confirms it.
 
 ## Exit test
+
+> v3.5: the exit-test tools (HTF bar boundaries, the lookahead log, the Data Window values) were removed from the indicator to make room for the ES confirmation under TradingView's token limit. Phase 2 passed with them. To repeat this test, use the archived single file from git history (commit 6a015aa, `pine/MNQ_Engine_SingleFile.pine`).
+
 ### Test 1: no value changes before its HTF bar closes (Bar Replay)
 1. Indicator settings → Exit test: **Show HTF bar boundaries = 4H**, **Lookahead self-check = on** (v3.1: it writes to Pine Logs only if a violation is found; the per-update log was removed). Open the **Data Window** (right sidebar) and **Pine Logs** (Pine Editor → ⋯ → Pine Logs).
 2. Chart settings → Symbol → Timezone = (UTC-5) New York, so chart times read in ET.
