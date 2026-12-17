@@ -1514,6 +1514,7 @@ export stageText(int st) =>
 // @field mssWindow CONFIRMED: MSS within N bars of the sweep extreme (20).
 // @field momBody CONFIRMED: MSS-bar body ≥ x × session ATR allows entry at the MSS close (0.8).
 // @field retestExpiry CONFIRMED: retest must come within N bars of the MSS (30).
+// @field rearmMax CONFIRMED: when the retest window runs out and the context still favours the side, re-arm for a fresh MSS up to N times (0 = off).
 // @field fvgMinTicks FVG min size in ticks (2).
 // @field fvgMinAtr FVG min size in ATR (0.25).
 // @field stopTicks Stop buffer ticks (2).
@@ -1546,6 +1547,7 @@ export type V2Params
     int   mssWindow     = 20
     float momBody       = 0.8
     int   retestExpiry  = 30
+    int   rearmMax      = 0
     int   fvgMinTicks   = 2
     float fvgMinAtr     = 0.25
     int   stopTicks     = 2
@@ -1659,6 +1661,10 @@ export type V2Bar
 // @field fSweep Flow of the sweep window (est.).
 // @field doneBar Bar it signalled or ended.
 // @field zone Zone box drawn by the indicator.
+// @field rearms Times this setup was re-armed after its retest window ran out (0 = original).
+// @field rearmFrom MSS bar before the last re-arm: a fresh MSS must break a swing formed after it.
+// @field rearmBar Bar of the last re-arm: the MSS window counts from here.
+// @field ctxOk Set by the caller each bar: the context still favours this side (allows a re-arm).
 export type Rev
     string     id
     int        dir
@@ -1691,6 +1697,10 @@ export type Rev
     FlowStats  fSweep
     int        doneBar
     box        zone
+    int        rearms    = 0
+    int        rearmFrom
+    int        rearmBar
+    bool       ctxOk     = false
 
 // @type Continuation state for one side.
 // @field dir +1 long, -1 short.
@@ -1847,7 +1857,7 @@ export revStep(Rev r, V2Bar b, V2Params p, bool allowEntry) =>
             if r.state == 1
                 float lv   = d == 1 ? b.swHi : b.swLo
                 int   lb   = d == 1 ? b.swHiBar : b.swLoBar
-                bool  setL = not na(lv) and not na(lb) and (na(r.mssLevel) or (lb != r.mssLvlBar and lb > e.extremeBar and (d == 1 ? lv < r.mssLevel : lv > r.mssLevel)))
+                bool  setL = not na(lv) and not na(lb) and (na(r.rearmFrom) or (lb > r.rearmFrom and (d == 1 ? b.c < lv : b.c > lv))) and (na(r.mssLevel) or (lb != r.mssLvlBar and lb > e.extremeBar and (d == 1 ? lv < r.mssLevel : lv > r.mssLevel)))
                 r.mssLevel  := setL ? lv : r.mssLevel
                 r.mssLvlBar := setL ? lb : r.mssLvlBar
                 bool brk = not na(r.mssLevel) and b.bi > e.extremeBar and (d == 1 ? b.c > r.mssLevel : b.c < r.mssLevel)
@@ -1860,8 +1870,8 @@ export revStep(Rev r, V2Bar b, V2Params p, bool allowEntry) =>
                     r.zoneTop  := hasF ? r.fvgTop : hasI ? r.ifvgTop : d == 1 ? r.mssLevel + 0.10 * sA : r.mssLevel + 0.25 * sA
                     r.zoneBot  := hasF ? r.fvgBot : hasI ? r.ifvgBot : d == 1 ? r.mssLevel - 0.25 * sA : r.mssLevel - 0.10 * sA
                     r.zoneName := hasF ? "FVG" : hasI ? "IFVG" : "MSS level"
-                else if b.bi - e.extremeBar >= p.mssWindow
-                    ev := revKill(r, "No MSS within " + str.tostring(p.mssWindow) + " bars of the sweep (needed a close " + (d == 1 ? "above " : "below ") + fmtPt(r.mssLevel) + ")", b.bi)
+                else if b.bi - nz(r.rearmBar, e.extremeBar) >= p.mssWindow
+                    ev := revKill(r, "No MSS within " + str.tostring(p.mssWindow) + (na(r.rearmBar) ? " bars of the sweep" : " bars of the re-arm") + " (needed a close " + (d == 1 ? "above " : "below ") + fmtPt(r.mssLevel) + ")", b.bi)
             // EARLY: reclaim held + an early reversal bar, within earlyWindow bars of the reclaim
             bool eWin = ev == 0 and not r.earlyDone and b.bi >= r.armBar
             bool eExp = eWin and b.bi - r.armBar > p.earlyWindow
@@ -1882,7 +1892,26 @@ export revStep(Rev r, V2Bar b, V2Params p, bool allowEntry) =>
                 else
                     bool lostZ = d == 1 ? b.c < r.zoneBot : b.c > r.zoneTop
                     bool expZ  = b.bi - r.mssBar > p.retestExpiry
-                    ev := lostZ ? revKill(r, r.zoneName + " " + fmtPt(r.zoneBot) + "–" + fmtPt(r.zoneTop) + " lost: close beyond it before an entry", b.bi) : expZ ? revKill(r, "No retest of the " + r.zoneName + " within " + str.tostring(p.retestExpiry) + " bars of the MSS", b.bi) : ev
+                    // Re-arm instead of ending: price left without a retest, the zone was not lost and the context still favours the side.
+                    // It then needs a FRESH MSS (close beyond a swing formed after the old MSS, with price below / above it first) and builds
+                    // a new zone from new evidence. Every entry rule (zone retest, stop, room, grade) applies unchanged. New setup ID.
+                    bool again = expZ and not lostZ and r.ctxOk and r.rearms < p.rearmMax
+                    ev := lostZ ? revKill(r, r.zoneName + " " + fmtPt(r.zoneBot) + "–" + fmtPt(r.zoneTop) + " lost: close beyond it before an entry", b.bi) : expZ and not again ? revKill(r, "No retest of the " + r.zoneName + " within " + str.tostring(p.retestExpiry) + " bars of the MSS", b.bi) : ev
+                    if again
+                        r.rearms    += 1
+                        r.id        := str.substring(e.id, 5) + "-R" + str.tostring(r.rearms)
+                        r.reason    := "Re-armed " + str.tostring(r.rearms) + "/" + str.tostring(p.rearmMax) + ": no retest within " + str.tostring(p.retestExpiry) + " bars, context still " + (d == 1 ? "bullish" : "bearish") + ". Waiting for a fresh MSS"
+                        r.state     := 1
+                        r.earlyDone := true
+                        r.rearmFrom := r.mssBar
+                        r.rearmBar  := b.bi
+                        r.mssLevel  := na
+                        r.dispSeen  := false
+                        r.dispBody  := na
+                        r.fvgBar    := na
+                        r.ifvgTop   := na
+                        r.touchBar  := na
+                        r.zone      := na
                     if not lostZ and not expZ
                         bool  touch = d == 1 ? b.l <= r.zoneTop : b.h >= r.zoneBot
                         float rng2  = b.h - b.l
@@ -1903,7 +1932,7 @@ export revWhy(Rev r, float lastH, float lastL, int bi, V2Params p) =>
     string s = ""
     if r.state == 1
         string early = r.earlyDone ? "" : "EARLY: close " + (d == 1 ? "> " + fmtPt(lastH) : "< " + fmtPt(lastL)) + " with body ≥ " + fmtPt(p.earlyBody * r.sAtr) + " pt, or a rejection bar (" + str.tostring(math.max(0, p.earlyWindow - (bi - r.armBar))) + " bar(s) left)"
-        string conf  = "CONFIRMED: MSS needs a close " + (d == 1 ? "> " : "< ") + fmtPt(r.mssLevel) + " (" + str.tostring(math.max(0, p.mssWindow - (bi - r.sw.extremeBar))) + " bars left)"
+        string conf  = (r.rearms > 0 ? "RE-ARMED " + str.tostring(r.rearms) + "/" + str.tostring(p.rearmMax) + " · " : "") + "CONFIRMED: " + (r.rearms > 0 ? "fresh " : "") + "MSS needs a close " + (d == 1 ? "> " : "< ") + (na(r.mssLevel) ? "a new swing " + (d == 1 ? "high" : "low") + " (waiting for it to form)" : fmtPt(r.mssLevel)) + " (" + str.tostring(math.max(0, p.mssWindow - (bi - nz(r.rearmBar, r.sw.extremeBar)))) + " bars left)"
         s := early == "" ? conf : early + "\n" + conf
     else if r.state == 2
         s := "CONFIRMED: MSS ✓ → retest " + r.zoneName + " " + fmtPt(r.zoneBot) + "–" + fmtPt(r.zoneTop) + ", then a " + (d == 1 ? "bullish" : "bearish") + " close (" + str.tostring(math.max(0, p.retestExpiry - (bi - r.mssBar))) + " bars left)"

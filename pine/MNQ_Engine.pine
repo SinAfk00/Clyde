@@ -54,6 +54,7 @@ string sessON        = input.session("1800-0930", "Overnight high / low window",
 string G_V2C = "v2 · CONFIRMED"
 float  momBody      = input.float(0.8, "Enter at the MSS close if its body ≥ x × session ATR", minval = 0.0, step = 0.05, group = G_V2C, tooltip = "Otherwise wait for a retest of the FVG, IFVG or the broken MSS level. MSS window, FVG size and stop buffer come from the Execution and Risk groups.")
 int    retestExpiry = input.int(30, "Retest must come within N bars of the MSS", minval = 1, maxval = 200, group = G_V2C)
+int    rearmMax     = input.int(2, "No retest in time: re-arm for a fresh MSS (max times)", minval = 0, maxval = 5, group = G_V2C, tooltip = "When the retest window runs out without an entry, the setup is not simply closed if the context still favours its side: price on the trade side of VWAP, 5M structure not against it, 1M market not trending against it. It then waits for a FRESH MSS (price first below / above a swing formed after the old MSS, then a close beyond it, within the MSS window) and builds a new zone from new evidence, under a new setup ID. Every entry rule applies unchanged: retest + close, stop, room, minimum grade, ES. The setup still ends if the sweep extreme or the zone is lost. 0 = off.")
 
 string G_V2T = "v2 · CONTINUATION & market state"
 string vwapMode    = input.string("RTH (09:30)", "VWAP anchor", options = ["RTH (09:30)", "Globex (18:00)"], group = G_V2T)
@@ -238,7 +239,7 @@ bool   showSkips    = input.bool(true, "Mark skipped / ended setups on the chart
 bool   alertSignals = input.bool(true, "alert() on signals (create one alert: Any alert() function call)", group = G_DS)
 
 float act = entryStyle == "Active (more entries)" ? 0.65 : 1.0
-var core.V2Params v2P = core.V2Params.new(strongDepth = v2StrongDepth, maxDepth = v2MaxDepth, strongReclaim = v2StrongRecl, maxReclaim = v2MaxRecl, wickMin = wickMin, earlyWindow = earlyWindow + (act < 1 ? 2 : 0), earlyBody = earlyBody * act, earlyWick = earlyWick, earlyPenalty = earlyPenalty, mssWindow = mssWindow, momBody = momBody * act, retestExpiry = retestExpiry, fvgMinTicks = fvgMinTicks, fvgMinAtr = fvgMinAtr, stopTicks = stopTicks, stopAtr = stopAtr, minRAtr = v2MinRAtr, maxRAtr = maxRAtr, tp1R = tp1R, tp2R = tp2R, minRoomR = minRoomR * act, pointValue = pointValue, riskUsd = riskUsd, maxQty = maxQty, scoreB = scoreB, scoreA = scoreA, scoreAp = scoreAp, pbMinAtr = pbMinAtr * act, contBody = contBody * act, pbWindow = pbWindow, contCooldown = contCooldown)
+var core.V2Params v2P = core.V2Params.new(strongDepth = v2StrongDepth, maxDepth = v2MaxDepth, strongReclaim = v2StrongRecl, maxReclaim = v2MaxRecl, wickMin = wickMin, earlyWindow = earlyWindow + (act < 1 ? 2 : 0), earlyBody = earlyBody * act, earlyWick = earlyWick, earlyPenalty = earlyPenalty, mssWindow = mssWindow, momBody = momBody * act, retestExpiry = retestExpiry, rearmMax = rearmMax, fvgMinTicks = fvgMinTicks, fvgMinAtr = fvgMinAtr, stopTicks = stopTicks, stopAtr = stopAtr, minRAtr = v2MinRAtr, maxRAtr = maxRAtr, tp1R = tp1R, tp2R = tp2R, minRoomR = minRoomR * act, pointValue = pointValue, riskUsd = riskUsd, maxQty = maxQty, scoreB = scoreB, scoreA = scoreA, scoreAp = scoreAp, pbMinAtr = pbMinAtr * act, contBody = contBody * act, pbWindow = pbWindow, contCooldown = contCooldown)
 
 // ═══════════════════════════════ CHART GUARD ══════════════════════════════
 // 1m chart: full engine. Above 1m: view-only mode (HTF bias + liquidity levels).
@@ -747,10 +748,9 @@ if showOR and chartSec < 86400 and orToday and orT != nz(orDrawn)
     orDrawn := orT
     int    tEnd = orT + 390 * 60000   // 16:00 New York the same day
     string when = fmtM(orT) + "–" + fmtM(orT + 900000) + " " + myPlace + " = 09:30–09:45 New York (" + str.format_time(orT, "EEE yyyy-MM-dd", NY) + ")"
-    orLn.push(line.new(orT, orH, tEnd, orH, xloc = xloc.bar_time, color = orCol, width = 2))
-    orLn.push(line.new(orT, orL, tEnd, orL, xloc = xloc.bar_time, color = orCol, width = 2))
-    orLb.push(label.new(tEnd, orH, "ORH " + px(orH), xloc = xloc.bar_time, style = label.style_label_left, color = color(na), textcolor = orCol, size = size.small, tooltip = "Opening range HIGH " + px(orH) + "\n" + when + "\nConfirmed at " + fmtM(orT + 900000) + " " + myPlace + "; never moved."))
-    orLb.push(label.new(tEnd, orL, "ORL " + px(orL), xloc = xloc.bar_time, style = label.style_label_left, color = color(na), textcolor = orCol, size = size.small, tooltip = "Opening range LOW " + px(orL) + "\n" + when + "\nConfirmed at " + fmtM(orT + 900000) + " " + myPlace + "; never moved."))
+    for [k, lv] in array.from(orH, orL)
+        orLn.push(line.new(orT, lv, tEnd, lv, xloc = xloc.bar_time, color = orCol, width = 2))
+        orLb.push(label.new(tEnd, lv, (k == 0 ? "ORH " : "ORL ") + px(lv), xloc = xloc.bar_time, style = label.style_label_left, color = color(na), textcolor = orCol, size = size.small, tooltip = "Opening range " + (k == 0 ? "HIGH " : "LOW ") + px(lv) + "\n" + when + "\nConfirmed at " + fmtM(orT + 900000) + " " + myPlace + "; never moved."))
     if showORMid
         orLn.push(line.new(orT, orMid, tEnd, orMid, xloc = xloc.bar_time, color = color.new(orCol, 40), style = line.style_dotted))
     if showORBox
@@ -1001,7 +1001,7 @@ v2Ctx(int d) =>
 
 sigReason(core.Sig sg, core.Rev r, string zones, core.Orb ob) =>
     string nm = sg.dir == 1 ? "ORH" : "ORL"
-    string tx = sg.model == 4 ? "✓ opening range " + px(orL) + "–" + px(orH) + " (09:30–09:45 New York = " + fmtM(orT) + "–" + fmtM(orT + 900000) + " " + myPlace + ")\n" + (sg.tag == "RETEST" ? "✓ " + nm + " broken, then retested and held: " + (sg.dir == 1 ? "bullish" : "bearish") + " close back away from " + nm : "✓ " + nm + " breakout accepted: " + str.tostring(ob.nAcc) + " close(s) beyond " + nm + (ob.nAcc == 1 ? " on a strong breakout bar (early entry)" : "")) + "\n✓ entry within " + fmtN(orbMaxExt) + "×ATR of " + nm + " (not chasing)\n· daily bias " + str.tostring(dailyB, "0") + " " + core.dailyLabel(dailyB) + " · price action decides; news only adds or removes points" : sg.model == 1 ? "✓ " + r.gradeTxt + "\n✓ early reversal bar " + str.tostring(sg.bar - r.armBar) + " bar(s) after the reclaim\n· MSS not confirmed yet" + (na(r.mssLevel) ? "" : " (level " + px(r.mssLevel) + ")") + ": more risk" : sg.model == 2 ? "✓ " + r.gradeTxt + "\n✓ MSS: close beyond " + px(r.mssLevel) + ", " + str.tostring(r.mssBar - r.sw.extremeBar) + " bars after the sweep\n" + (sg.bar == r.mssBar ? "✓ entry at the MSS close (body ≥ " + fmtN(v2P.momBody) + "×ATR)" : "✓ retest of the " + r.zoneName + " " + px(r.zoneBot) + "–" + px(r.zoneTop) + " with a " + (sg.dir == 1 ? "bullish" : "bearish") + " close") : "✓ trend: 5M structure " + (sg.dir == 1 ? "bullish" : "bearish") + ", HTF not opposite, close " + (sg.dir == 1 ? "above" : "below") + " VWAP\n✓ pullback into " + zones + "\n✓ resumption: close beyond the previous bar's " + (sg.dir == 1 ? "high" : "low")
+    string tx = sg.model == 4 ? "✓ opening range " + px(orL) + "–" + px(orH) + " (09:30–09:45 New York = " + fmtM(orT) + "–" + fmtM(orT + 900000) + " " + myPlace + ")\n" + (sg.tag == "RETEST" ? "✓ " + nm + " broken, then retested and held: " + (sg.dir == 1 ? "bullish" : "bearish") + " close back away from " + nm : "✓ " + nm + " breakout accepted: " + str.tostring(ob.nAcc) + " close(s) beyond " + nm + (ob.nAcc == 1 ? " on a strong breakout bar (early entry)" : "")) + "\n✓ entry within " + fmtN(orbMaxExt) + "×ATR of " + nm + " (not chasing)\n· daily bias " + str.tostring(dailyB, "0") + " " + core.dailyLabel(dailyB) + " · price action decides; news only adds or removes points" : sg.model == 1 ? "✓ " + r.gradeTxt + "\n✓ early reversal bar " + str.tostring(sg.bar - r.armBar) + " bar(s) after the reclaim\n· MSS not confirmed yet" + (na(r.mssLevel) ? "" : " (level " + px(r.mssLevel) + ")") + ": more risk" : sg.model == 2 ? "✓ " + r.gradeTxt + "\n✓ " + (r.rearms > 0 ? "fresh MSS (re-armed " + str.tostring(r.rearms) + "×, the first zone got no retest)" : "MSS") + ": close beyond " + px(r.mssLevel) + ", " + str.tostring(r.mssBar - nz(r.rearmFrom, r.sw.extremeBar)) + (r.rearms > 0 ? " bars after the previous MSS\n" : " bars after the sweep\n") + (sg.bar == r.mssBar ? "✓ entry at the MSS close (body ≥ " + fmtN(v2P.momBody) + "×ATR)" : "✓ retest of the " + r.zoneName + " " + px(r.zoneBot) + "–" + px(r.zoneTop) + " with a " + (sg.dir == 1 ? "bullish" : "bearish") + " close") : "✓ trend: 5M structure " + (sg.dir == 1 ? "bullish" : "bearish") + ", HTF not opposite, close " + (sg.dir == 1 ? "above" : "below") + " VWAP\n✓ pullback into " + zones + "\n✓ resumption: close beyond the previous bar's " + (sg.dir == 1 ? "high" : "low")
     tx + "\n✓ stop " + sg.stopNote + "\n✓ room: TP1 " + fmtN(sg.rr1) + "R (" + sg.tp1Name + "), TP2 " + fmtN(sg.rr2) + "R (" + sg.tp2Name + ")"
 
 
@@ -1132,6 +1132,8 @@ if execTf and barstate.isconfirmed and liqReady
     for d in array.from(1, -1)
         core.Rev r = d == 1 ? longR : shortR
         if not na(r)
+            // Context for a re-arm (used only if the retest window runs out on this bar)
+            r.ctxOk := (d == 1 ? close > vwapV : close < vwapV) and h5.state != -d and regime != -d
             int ev = core.revStep(r, barAt2(0), v2P, true)
             if (ev == 1 and useEarly) or (ev == 2 and useConf)
                 reqs.push(reqRev(r, d, ev, true))
