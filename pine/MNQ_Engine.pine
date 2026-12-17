@@ -2,7 +2,7 @@
 indicator("MNQ Engine · v3 (NY opening range · news · ORB + v2 entries)", shorttitle = "MNQ v3", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 100)
 
 // ▼▼▼ Replace YOUR_USERNAME with your TradingView username, and 3 with the library version you published. ▼▼▼
-import YOUR_USERNAME/MNQCore/5 as core
+import YOUR_USERNAME/MNQCore/6 as core
 
 // ═══════════════════════════════ INPUTS: PHASE 2 ══════════════════════════
 string G_GUARD = "Chart guard"
@@ -25,6 +25,18 @@ int    stopCool   = input.int(20, "After a stop: no new signal in the same direc
 int    maxLossRow = input.int(2, "Stop signalling for the day after N stops in a row", minval = 0, maxval = 10, group = G_ENG, tooltip = "Counted per New York day; a TP1 or TP2 resets the count. 0 = off.")
 string entryStyle = input.string("Balanced", "Entry style", options = ["Balanced", "Active (more entries)"], group = G_ENG, tooltip = "Active scales these down to 65%: the EARLY bar body, the MSS momentum body, the continuation pullback depth and resumption body, and the room needed to the nearest opposing pool (1.5R becomes about 1R). The EARLY window gets 2 more bars. More signals, smaller moves, more noise: compare both in the strategy.")
 int    maxTradeBars = input.int(60, "Open signal times out after N bars", minval = 5, maxval = 500, group = G_ENG)
+
+string G_ES = "ES confirmation (intermarket)"
+bool   useEs   = input.bool(true, "Use ES as a confirmation filter", group = G_ES, tooltip = "ES is read inside this script with request.security (no second chart or script needed): last CLOSED bar of the same timeframe, never the forming one. ES never creates an MNQ entry; it only confirms, warns (CAUTION) or holds back a signal the MNQ engine already found. Missing or late ES data = NO CONFIRMATION (never a false confirmation).")
+string esSym   = input.symbol("CME_MINI:ES1!", "ES symbol", group = G_ES)
+int    esNeed  = input.int(3, "ES score needed (of 5)", minval = 1, maxval = 5, group = G_ES, tooltip = "5 checks, each +1 bullish / -1 bearish: VWAP side, MSS state, HH-HL / LH-LL, a recent liquidity event (PDH / PDL / ORH / ORL sweep or breakout) and a recent displacement. ES is BULLISH at +N or more, BEARISH at -N or less, else NEUTRAL.")
+int    esBars  = input.int(15, "Recent = within N bars", minval = 2, maxval = 120, group = G_ES, tooltip = "How long a liquidity event, displacement or divergence stays relevant.")
+int    esSwing = input.int(3, "Swing pivot length", minval = 1, maxval = 10, group = G_ES)
+int    esHiLen = input.int(20, "Divergence: new high / low of N bars", minval = 5, maxval = 200, group = G_ES)
+float  esDisp  = input.float(1.2, "Displacement: body ≥ x × ATR(14)", minval = 0.3, step = 0.1, group = G_ES)
+bool   esBlock = input.bool(true, "Hold back an MNQ signal when ES is strongly against it", group = G_ES, tooltip = "Strongly against = ES score of -N or worse for that direction (CAUTION). On: the signal is skipped with that reason. Off: it only loses the points below. A neutral ES never blocks anything.")
+int    esPlus  = input.int(5, "Score points: ES confirms", minval = 0, maxval = 20, group = G_ES)
+int    esMinus = input.int(8, "Score points: ES against (half for a divergence)", minval = 0, maxval = 30, group = G_ES)
 
 string G_V2S = "v2 · sweep & EARLY"
 float  v2StrongDepth = input.float(1.0, "Strong sweep: depth ≤ x × session ATR", minval = 0.1, step = 0.05, group = G_V2S, tooltip = "Session ATR = max(14-bar ATR, median range of this minute over past sessions). The open and news bars are no longer 'too deep' against a quiet pre-open ATR.")
@@ -250,7 +262,7 @@ if viewMode and not allowView
 if not allowOtherSymbol and syminfo.root != "MNQ"
     runtime.error("MNQ Engine needs MNQ1! (this chart is " + syminfo.tickerid + "). For testing only, turn on 'Allow a non-MNQ symbol'.")
 
-// ═══════════════════════════════ HTF REQUESTS (13 in total) ═══════════════
+// ═══════════════════════════════ HTF REQUESTS (14 in total) ═══════════════
 // Every library feed returns x[1] and is requested with lookahead_on: the
 // expr[1] + lookahead_on pattern. Only CLOSED HTF bars are ever used.
 // A feed below the chart timeframe is not real HTF data: it is requested on the
@@ -298,6 +310,8 @@ float yldNow  = macroPx(symYld)
 float dxyNow  = macroPx(symDxy)
 float semiNow = macroPx(ticker.modify(symSemi, session.extended))
 float leadNow = macroPx(ticker.modify(symLead, session.extended))
+// ES intermarket feed (1 request): last CLOSED bar of the same timeframe, expr[1] + lookahead_on. Read in the ES CONFIRMATION block.
+[esSt, esVs, esHh, esLk, esLDir, esLAge, esMAge, esDDir, esDAge, esNh, esNl, esT] = request.security(esSym, timeframe.period, core.imFeed(esSwing, esHiLen, vwapMode == "RTH (09:30)", esDisp), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
 float pwl = okW ? pwlr : na
 int   pwo = okW ? pwor : na
 int   pwc = okW ? pwcr : na
@@ -626,6 +640,35 @@ int   bucket  = int(math.floor(mod / 30.0))
 bool  inRth     = not na(time(timeframe.period, "0930-1600", "America/New_York"))
 bool  rthStart  = inRth and not inRth[1]
 float vwapV     = ta.vwap(hlc3, vwapMode == "RTH (09:30)" ? rthStart : dayRoll)
+
+// ── ES CONFIRMATION (intermarket). A filter only: it never creates an entry and never changes stops or targets. ──
+// MNQ's own feed, same [1] values, so ES and MNQ are compared bar for bar.
+[mSt, mVs, mHh, mLk, mLDir, mLAge, mMAge, mDDir, mDAge, mNh, mNl, mT] = core.imFeed(esSwing, esHiLen, vwapMode == "RTH (09:30)", esDisp)
+// ES data is usable only when it exists and is the bar just closed (one missing ES bar tolerated). Otherwise: no confirmation, no points.
+bool esOk    = useEs and not na(esSt) and not na(esVs) and not na(esT) and not na(time[1]) and esT >= time[1] - chartSec * 1000
+int  esScore = esOk ? esVs + esSt + esHh + (esLAge <= esBars ? esLDir : 0) + (esDAge <= esBars ? esDDir : 0) : 0
+int  esDir   = esScore >= esNeed ? 1 : esScore <= -esNeed ? -1 : 0
+// Divergence: +1 = MNQ relatively strong, -1 = MNQ relatively weak. A warning, not a reversal signal.
+int  imEv    = not esOk ? 0 : esNh and not (mNh or mNh[1] or mNh[2]) ? -1 : esNl and not (mNl or mNl[1] or mNl[2]) ? 1 : 0
+var int imEvDir = 0
+var int imEvBar = na
+imEvDir := imEv != 0 ? imEv : (imEvDir == -1 and mNh) or (imEvDir == 1 and mNl) ? 0 : imEvDir
+imEvBar := imEv != 0 ? bar_index : imEvBar
+int  imStDv  = esOk and esSt != 0 and mSt == -esSt ? -esSt : 0
+int  imDiv   = imStDv != 0 ? imStDv : imEvDir != 0 and bar_index - imEvBar <= esBars ? imEvDir : 0
+string imDivTxt = imStDv == -1 ? "ES bullish while MNQ weak" : imStDv == 1 ? "ES bearish while MNQ strong" : imDiv == -1 ? "ES new high, MNQ failed to make one" : imDiv == 1 ? "ES new low, MNQ failed to make one" : ""
+// Final read for an MNQ setup in direction d: 1 CONFIRMED · 0 NO CONFIRMATION · -1 CAUTION (divergence against d) · -2 CAUTION (ES strongly against d).
+imFinal(int d) => not esOk ? 0 : esScore * d <= -esNeed ? -2 : imDiv == -d ? -1 : esScore * d >= esNeed and esVs == d and esSt * d >= 0 and not (esLAge <= esBars and esLDir == -d) ? 1 : 0
+imFinalTxt(int d) =>
+    int f = imFinal(d)
+    f == 1 ? (d == 1 ? "LONG CONFIRMED" : "SHORT CONFIRMED") : f < 0 ? "CAUTION" : "NO CONFIRMATION"
+// Score points and breakdown line for the setup's confidence score (SL / TP untouched).
+esPtsOf(int d) =>
+    int f = imFinal(d)
+    f == 1 ? esPlus : f == -1 ? -int(esMinus / 2) : f == -2 and not esBlock ? -esMinus : 0
+esNameOf(int d) =>
+    int f = imFinal(d)
+    f == 1 ? "ES confirms (ES score " + str.tostring(esScore) + "/5)" : f == -1 ? "intermarket divergence: " + imDivTxt : f == -2 ? "ES strongly against (ES score " + str.tostring(esScore) + "/5)" : ""
 float erDen     = math.sum(math.abs(close - close[1]), erLen)
 float erV       = erDen > 0 ? math.abs(close - close[erLen]) / erDen : na
 int   regime    = na(erV) ? 0 : erV >= erTrend ? (close > close[erLen] ? 1 : -1) : 0
@@ -935,7 +978,7 @@ var int    lossRow     = 0    // stops in a row this New York day
 if barDay != barDay[1]
     lossRow := 0
 // Why a new signal in direction d is paused after losses ("" when it is not).
-lossBlock(int d) => maxLossRow > 0 and lossRow >= maxLossRow ? str.tostring(lossRow) + " stops in a row today: no more signals until the next New York day" : stopCool > 0 and not na(lastStopBar) and d == lastStopDir and bar_index - lastStopBar <= stopCool ? "stopped out " + str.tostring(bar_index - lastStopBar) + " bar(s) ago in this direction: pause of " + str.tostring(stopCool) + " bars" : ""
+lossBlock(int d) => maxLossRow > 0 and lossRow >= maxLossRow ? str.tostring(lossRow) + " stops in a row today: no more signals until the next New York day" : stopCool > 0 and not na(lastStopBar) and d == lastStopDir and bar_index - lastStopBar <= stopCool ? "stopped out " + str.tostring(bar_index - lastStopBar) + " bar(s) ago in this direction: pause of " + str.tostring(stopCool) + " bars" : esBlock and imFinal(d) == -2 ? "CAUTION: ES strongly against this direction (ES score " + str.tostring(esScore) + "/5)" : ""
 var array<string> skipLog = array.new<string>()   // last skipped / ended setups (board tooltip)
 // Records why a setup did not become a signal: board row, log, and a small ✗ on the chart (tap it for the reason).
 noteSkip(string txt, int d) =>
@@ -974,7 +1017,7 @@ drawSig(core.Sig s) =>
 
 alertSig(core.Sig s) =>
     if alertSignals
-        alert("MNQ " + sigLabel(s) + " | id=" + s.id + " | entry=" + px(s.entry) + " (market next bar) | stop=" + px(s.stop) + " | TP1=" + px(s.tp1) + " (" + fmtN(s.rr1) + "R) | TP2=" + px(s.tp2) + " (" + fmtN(s.rr2) + "R) | qty=" + str.tostring(s.qty) + " | score=" + str.tostring(s.score) + "/100 (not a probability) | HTF bias=" + core.biasLabelText(biasLbl) + " (" + core.trendTagText(s.trendTag) + ") | daily bias=" + str.tostring(dailyB, "0") + " " + core.dailyLabel(dailyB) + " | news=" + (na(newsS) ? "none" : str.tostring(newsS, "0")) + " | " + str.format_time(s.t, "HH:mm", tz) + " " + myPlace + " | flow estimated | confirmed bar close", alert.freq_once_per_bar_close)
+        alert("MNQ " + sigLabel(s) + " | id=" + s.id + " | entry=" + px(s.entry) + " (market next bar) | stop=" + px(s.stop) + " | TP1=" + px(s.tp1) + " (" + fmtN(s.rr1) + "R) | TP2=" + px(s.tp2) + " (" + fmtN(s.rr2) + "R) | qty=" + str.tostring(s.qty) + " | score=" + str.tostring(s.score) + "/100 (not a probability) | HTF bias=" + core.biasLabelText(biasLbl) + " (" + core.trendTagText(s.trendTag) + ") | daily bias=" + str.tostring(dailyB, "0") + " " + core.dailyLabel(dailyB) + " | news=" + (na(newsS) ? "none" : str.tostring(newsS, "0")) + " | " + str.format_time(s.t, "HH:mm", tz) + " " + myPlace + " | ES=" + imFinalTxt(s.dir) + (imDiv != 0 ? " (" + imDivTxt + ")" : "") + " | flow estimated | confirmed bar close", alert.freq_once_per_bar_close)
     true
 
 
@@ -1013,7 +1056,7 @@ barAt2(int i) =>
     core.V2Bar.new(bi = bar_index - i, t = time[i], o = open[i], h = high[i], l = low[i], c = close[i], ph = high[i + 1], pl = low[i + 1], atr = atrPrev[i], sAtr = sAtr[i], swHi = swHi2[i], swHiBar = swHiBar2[i], swLo = swLo2[i], swLoBar = swLoBar2[i], dispUp = dispUp[i], dispDn = dispDn[i], bodyAtr = bodyAtr[i], fvgUp = fvgUp[i], fvgUpTop = low[i], fvgUpBot = high[i + 2], fvgUpMidDisp = dispUp[i + 1], fvgDn = fvgDn[i], fvgDnTop = low[i + 2], fvgDnBot = high[i], fvgDnMidDisp = dispDn[i + 1], bearFvgTop = bearTop[i + 1], bearFvgBot = bearBot[i + 1], bullFvgTop = bullTop[i + 1], bullFvgBot = bullBot[i + 1])
 
 v2Ctx(int d) =>
-    core.V2Ctx.new(h5State = h5.state, trendTag = core.trendTag(d, biasLbl), alignCode = alCode, vwap = vwapV, regime = regime, cvdAgree = (cumD - cumD[5]) * d > 0, newsMacro = nmScore, newsOk = nmOk)
+    core.V2Ctx.new(h5State = h5.state, trendTag = core.trendTag(d, biasLbl), alignCode = alCode, vwap = vwapV, regime = regime, cvdAgree = (cumD - cumD[5]) * d > 0, newsMacro = nmScore, newsOk = nmOk, esPts = esPtsOf(d), esName = esNameOf(d))
 
 sigReason(core.Sig sg, core.Rev r, string zones, core.Orb ob) =>
     string nm = sg.dir == 1 ? "ORH" : "ORL"
@@ -1316,7 +1359,7 @@ plot(showVwap ? vwapV : na, "VWAP", color = color.new(#ffb300, 15), linewidth = 
 string tablePos = tablePosIn == "Top left" ? position.top_left : tablePosIn == "Bottom right" ? position.bottom_right : tablePosIn == "Bottom left" ? position.bottom_left : tablePosIn == "Middle right" ? position.middle_right : position.top_right
 
 bool detailed = boardMode == "Detailed"
-int  bRows    = viewMode ? 10 : detailed ? 17 : 13
+int  bRows    = viewMode ? 10 : detailed ? 19 : 15
 var table T = showTable ? table.new(tablePos, 2, bRows, bgcolor = color.new(#131722, 8), border_color = color.new(#2a2e39, 0), border_width = 1, frame_color = color.new(#434651, 0), frame_width = 1) : na
 
 cell(int c, int r, string txt, color tc = color.white, color bg = na, string tip = "") =>
@@ -1419,6 +1462,13 @@ mktRow() =>
     string lq  = liqReady ? "↑ " + nearTxt(highPools, false) + " · ↓ " + nearTxt(lowPools, false) : "levels warming up"
     vw + " · " + tr + " · " + vol + "\n" + lq + "\n" + mss + " · " + fvg
 
+// ES confirmation rows: what ES is doing, and what it means for the current MNQ setup.
+esRow() =>
+    string a = (esDir == 1 ? "BULLISH " : esDir == -1 ? "BEARISH " : "NEUTRAL ") + sgnF(esScore, "0") + "/5 · VWAP " + (esVs == 1 ? "ABOVE" : esVs == -1 ? "BELOW" : "AT") + " · " + (esSt == 1 ? "bullish MSS" : esSt == -1 ? "bearish MSS" : "no MSS") + (esMAge <= esBars ? " (" + str.tostring(esMAge) + " bars ago)" : "") + (esHh == 1 ? " · HH/HL" : esHh == -1 ? " · LH/LL" : "") + (esDAge <= esBars ? (esDDir == 1 ? " · displacement ↑" : " · displacement ↓") : "")
+    string b = "\nINTERMARKET " + (imDiv != 0 ? "DIVERGENCE ⚠ " + imDivTxt : esDir != 0 and mSt == esDir ? "CONFIRMED" : "NEUTRAL") + (esLAge <= esBars ? " · ES " + core.imLiqText(esLk) + " " + str.tostring(esLAge) + " bars ago" : "")
+    not useEs ? "off" : not esOk ? "ES data n/a (symbol, data or delay) → NO CONFIRMATION" : a + b
+string esTip = "ES = " + esSym + ", last CLOSED bar of this timeframe (one bar behind the chart, by design: no repaint). Score: VWAP side, MSS state, HH-HL / LH-LL, recent liquidity event, recent displacement (+1 / -1 each). INTERMARKET: CONFIRMED = ES direction matches MNQ's structure · DIVERGENCE = a warning (not a reversal signal). ES only confirms or warns; it never creates an MNQ entry."
+
 if not na(T) and barstate.isfirst
     table.merge_cells(T, 0, 0, 1, 0)
     if viewMode
@@ -1466,8 +1516,14 @@ if not na(T) and barstate.islast
         addRow("EVENT", (newsLock != "" ? "⛔ LOCKOUT " + newsLock + "\n" : "") + evTxt, evHot or newsLock != "" ? color.orange : color.new(color.white, 15), evList())
         addRow("NY OPEN", orTxt, orCol, "ORH / ORL = high / low of 09:30–09:45 New York, from the 15-minute bar. Fixed from 09:45 New York; never moved.")
         addRow("MARKET", mktRow(), color.new(color.white, 15), "VWAP " + vwapMode + " · 5M structure · market state (efficiency ratio) · RVOL vs the same minute of past sessions · CVD is ESTIMATED from bars, not real delta.")
+        bool rdL = isReady(1)
+        bool rdS = isReady(-1)
+        int  sd  = tradeOpen() ? bd.last.dir : rdL and not rdS ? 1 : rdS and not rdL ? -1 : 0
+        int  sf  = sd == 0 ? 0 : imFinal(sd)
+        addRow("ES", esRow(), not esOk ? neuCol : imDiv != 0 ? color.orange : dirCol(esDir), esTip)
+        addRow("CONFIRM", "MNQ SETUP " + (sd == 1 ? "LONG" : sd == -1 ? "SHORT" : "NONE") + " → " + (sd == 0 ? "NO CONFIRMATION" : imFinalTxt(sd)) + (sf == -2 and esBlock ? " (signal held back)" : ""), sf == 1 ? dirCol(sd) : sf < 0 ? color.orange : neuCol, "MNQ SETUP = the open trade, or the one side that is building (● or a pending trigger). LONG/SHORT CONFIRMED: ES agrees (+" + str.tostring(esPlus) + " points). CAUTION: ES strongly against" + (esBlock ? " (the signal is held back)" : " (-" + str.tostring(esMinus) + " points)") + " or a divergence against the setup (-" + str.tostring(int(esMinus / 2)) + "). NO CONFIRMATION: ES neutral or ES data missing: the MNQ setup is judged on its own, nothing is removed.")
         for d in array.from(1, -1)
-            bool rdy = isReady(d)
+            bool rdy = d == 1 ? rdL : rdS
             color dcl = d == 1 ? bullCol : bearCol
             addRow((rdy ? "● " : "○ ") + (d == 1 ? "LONG" : "SHORT"), readyText(d), rdy ? dcl : color.new(color.white, 25), readyTip(d))
         addRow("FORMING", bd.live == "" ? "nothing forming" : bd.live + "\n(developing · intrabar · not a signal until the bar closes)", bd.live == "" ? neuCol : color.orange, "Recomputed on every tick of the live bar. No marker, no alert, nothing stored. Signals and alerts come only at the bar close.")

@@ -410,6 +410,81 @@ export swingFeed(simple int L) =>
 export prevBarRange() =>
     [high[1], low[1], time[1], time_close[1]]
 
+// ─── Intermarket (ES confirmation) ─────────────────────────────────────────
+
+// Liquidity event at one level on this bar. side +1 = a high level (PDH / ORH), -1 = a low level (PDL / ORL).
+// Returns -side for a sweep / failed breakout (wick beyond, close back inside), +side for a breakout (close beyond after a close inside), 0 otherwise.
+lvlEv(float lv, int side) =>
+    na(lv) ? 0 : ((side == 1 ? high : low) - lv) * side > 0 and (close - lv) * side < 0 ? -side : (close - lv) * side > 0 and (close[1] - lv) * side <= 0 ? side : 0
+
+// @function Intermarket feed of the symbol it runs on (ES through request.security, or the chart symbol called directly). Simple price action only: swing structure + MSS, VWAP side, displacement, PDH/PDL and the 09:30-09:45 New York range, new N-bar highs/lows. Every element is the LAST CLOSED bar's value ([1]): request it on the chart timeframe with lookahead_on (expr[1] + lookahead_on, never repaints).
+// @param swLen Pivot length (bars on each side) for swing highs / lows.
+// @param nHi Lookback for a new N-bar high / low (divergence check).
+// @param rthVwap true: VWAP anchored at 09:30 New York; false: at the CME day start.
+// @param dispAtr Displacement: body >= dispAtr x ATR(14) of the previous bar.
+// @returns [mssState, vwapSide, hhCode, liqCode, liqDir, liqAge, mssAge, dispDir, dispAge, newHigh, newLow, barTime]. mssState +1 bullish / -1 bearish (last close beyond the last swing). hhCode +1 HH+HL, -1 LH+LL, 0 mixed. liqCode 1 PDH sweep, 2 PDH break, 3 ORH sweep, 4 ORH break, 5 PDL sweep, 6 PDL break, 7 ORL sweep, 8 ORL break. Ages are in bars of that symbol.
+export imFeed(simple int swLen, simple int nHi, bool rthVwap, float dispAtr) =>
+    var float sh1 = na
+    var float sh2 = na
+    var float sl1 = na
+    var float sl2 = na
+    var int   st  = 0
+    var int   mBar = na
+    var int   dDir = 0
+    var int   dBar = na
+    var int   lCode = 0
+    var int   lDir = 0
+    var int   lBar = na
+    var float pdh = na
+    var float pdl = na
+    var float dH  = na
+    var float dL  = na
+    var float oH  = na
+    var float oL  = na
+    float ph = ta.pivothigh(high, swLen, swLen)
+    float pl = ta.pivotlow(low, swLen, swLen)
+    sh2 := na(ph) ? sh2 : sh1
+    sh1 := na(ph) ? sh1 : ph
+    sl2 := na(pl) ? sl2 : sl1
+    sl1 := na(pl) ? sl1 : pl
+    int brk = not na(sh1) and close > sh1 and st != 1 ? 1 : not na(sl1) and close < sl1 and st != -1 ? -1 : 0
+    st   := brk != 0 ? brk : st
+    mBar := brk != 0 ? bar_index : mBar
+    float atr = ta.atr(14)
+    int dsp = math.abs(close - open) >= dispAtr * atr[1] ? (close > open ? 1 : -1) : 0
+    dDir := dsp != 0 ? dsp : dDir
+    dBar := dsp != 0 ? bar_index : dBar
+    int hh = sh1 > sh2 and sl1 > sl2 ? 1 : sh1 < sh2 and sl1 < sl2 ? -1 : 0
+    bool newDay = timeframe.change("1D")
+    bool rth = not na(time(timeframe.period, "0930-1600", "America/New_York"))
+    float vw = ta.vwap(hlc3, rthVwap ? rth and not rth[1] : newDay)
+    int vs = na(vw) ? 0 : close > vw ? 1 : close < vw ? -1 : 0
+    pdh := newDay ? dH : pdh
+    pdl := newDay ? dL : pdl
+    dH  := newDay ? high : math.max(dH, high)
+    dL  := newDay ? low : math.min(dL, low)
+    bool inOr = not na(time(timeframe.period, "0930-0945", "America/New_York"))
+    oH := newDay ? na : inOr ? (inOr[1] ? math.max(oH, high) : high) : oH
+    oL := newDay ? na : inOr ? (inOr[1] ? math.min(oL, low) : low) : oL
+    int e1 = lvlEv(pdh, 1)
+    int e2 = lvlEv(inOr ? na : oH, 1)
+    int e3 = lvlEv(pdl, -1)
+    int e4 = lvlEv(inOr ? na : oL, -1)
+    int k = e1 != 0 ? (e1 == -1 ? 1 : 2) : e2 != 0 ? (e2 == -1 ? 3 : 4) : e3 != 0 ? (e3 == 1 ? 5 : 6) : e4 != 0 ? (e4 == 1 ? 7 : 8) : 0
+    lDir  := k != 0 ? (e1 != 0 ? e1 : e2 != 0 ? e2 : e3 != 0 ? e3 : e4) : lDir
+    lCode := k != 0 ? k : lCode
+    lBar  := k != 0 ? bar_index : lBar
+    bool nh = high > ta.highest(high, nHi)[1]
+    bool nl = low < ta.lowest(low, nHi)[1]
+    int lAge = bar_index - lBar
+    int mAge = bar_index - mBar
+    int dAge = bar_index - dBar
+    [st[1], vs[1], hh[1], lCode[1], lDir[1], lAge[1], mAge[1], dDir[1], dAge[1], nh[1], nl[1], time[1]]
+
+// @function Name of an intermarket liquidity event code (imFeed liqCode).
+export imLiqText(int k) =>
+    k == 1 ? "PDH swept" : k == 2 ? "PDH broken" : k == 3 ? "ORH swept" : k == 4 ? "ORH broken" : k == 5 ? "PDL swept" : k == 6 ? "PDL broken" : k == 7 ? "ORL swept" : k == 8 ? "ORL broken" : ""
+
 // ─── Text ───────────────────────────────────────────────────────────────────
 
 // @function Pool name.
@@ -1660,6 +1735,8 @@ export type V2Ctx
     bool  cvdAgree
     int   newsMacro = 0
     bool  newsOk    = false
+    int   esPts     = 0
+    string esName   = ""
 
 // @type One signal (all models, legacy included), with its plan and live status.
 // @field id Setup ID, e.g. LONG-E-261215-0947-PDL. One signal per ID.
@@ -1969,7 +2046,8 @@ ctxTail(int sc0, string tx0, Sig s, V2Ctx x) =>
     tx := addIf(tx, "est. CVD agrees (last 5 bars)", cv)
     tx := addIf(tx, "TP2 ≥ 3R", t2)
     tx := addIf(tx, (nwp > 0 ? "news + macro agree (" : "news + macro against (") + str.tostring(x.newsMacro) + ")", nwp)
-    [sc0 + ht + cv + t2 + nwp, tx]
+    tx := addIf(tx, x.esName, x.esPts)
+    [sc0 + ht + cv + t2 + nwp + x.esPts, tx]
 
 // @function V2 confidence score, 0..100. PRIORS, uncalibrated, NOT a win probability. A missing optional item lowers the score; it never blocks the trade on its own.
 // @param s Signal with its plan.
