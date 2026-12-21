@@ -1,92 +1,90 @@
 //@version=6
-indicator("MNQ Engine · v4 (MTF confluence 30M → 15M → 5M → 1M)", shorttitle = "MNQ v4", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 100)
+indicator("MNQ Map · v5 (multi-session structure & levels · analysis only)", shorttitle = "MNQ Map", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 200)
 
-// ▼▼▼ Replace YOUR_USERNAME with your TradingView username, and 7 with the library version you published. ▼▼▼
-import YOUR_USERNAME/MNQCore/7 as core
+// ▼▼▼ Replace YOUR_USERNAME with your TradingView username, and 8 with the library version you published. ▼▼▼
+import YOUR_USERNAME/MNQCore/8 as core
+
+// ANALYSIS ONLY. This script maps structure, liquidity, zones and session levels across 4H / 1H / 30M /
+// 15M / 5M / 1M. It never says buy or sell, makes no entries, no stops, no targets and sends no trade alerts.
+// HTF values are always the LAST CLOSED bar of that timeframe (expr[1] + lookahead_on): no repaint, no lookahead.
 
 // ═══════════════════════════════ INPUTS ═══════════════════════════════════
-string G_GUARD = "Chart guard"
-bool   allowOtherSymbol = input.bool(false, "Allow a non-MNQ symbol (testing only)", group = G_GUARD)
-bool   allowView        = input.bool(true, "Above 1m: view-only mode", group = G_GUARD, tooltip = "Above 1m the script shows the 30M / 15M bias, key levels and HTF zones only. Setups, entries and alerts are 1m rules.")
+string G_GUARD = "Chart"
+bool   allowOtherSymbol = input.bool(false, "Allow a non-MNQ symbol (testing only)", group = G_GUARD, tooltip = "Made for 1m MNQ1!. On a higher chart timeframe the lower layers (1M, and anything below the chart) switch off; sweeps are graded on 1m only.")
 
-string G_CH = "MTF chain (1M execution)"
-int    brkWin   = input.int(60, "5M MSS / BOS within N 1m bars of the sweep", minval = 5, maxval = 300, group = G_CH)
-float  connAtr  = input.float(0.5, "Its leg starts within x × 5M ATR of the sweep extreme", minval = 0.0, step = 0.05, group = G_CH, tooltip = "Spatial link: the 5M leg that breaks structure must start at the swept extreme, so sweep and MSS are one move. A re-armed setup skips this check (its leg starts at a higher low / lower high).")
-float  dispMin  = input.float(1.0, "5M break displacement: body ≥ x × 5M ATR", minval = 0.1, step = 0.1, group = G_CH, tooltip = "Strongest body of the break bar and the 2 bars before it, in the break direction. A weaker break is not used: not every swing break is an MSS.")
-int    zoneWait = input.int(10, "5M zone (FVG / IFVG / OB) within N 1m bars of the break", minval = 0, maxval = 60, group = G_CH)
-int    retWin   = input.int(45, "Return into the zone within N 1m bars", minval = 1, maxval = 300, group = G_CH)
-int    cisdWin  = input.int(20, "1M CISD within N 1m bars of the first touch", minval = 1, maxval = 120, group = G_CH)
-float  cisdBody = input.float(0.3, "CISD bar body ≥ x × session ATR", minval = 0.0, step = 0.05, group = G_CH, tooltip = "CISD (change in state of delivery): a 1m close beyond the OPEN of the last run of opposite candles (the candles that delivered price into the zone).")
-int    rearmMax = input.int(2, "Re-arm on a fresh 5M break (max times)", minval = 0, maxval = 5, group = G_CH, tooltip = "No return or no CISD in time, or a newer 5M break while waiting: the setup moves to the fresh break and its zone while the sweep extreme holds. The ID gets -R1, -R2.")
+string G_TF = "Timeframes & zones"
+bool   use4    = input.bool(true, "Zones: 4H", group = G_TF, inline = "tf")
+bool   use1h   = input.bool(true, "1H", group = G_TF, inline = "tf")
+bool   use30   = input.bool(true, "30M", group = G_TF, inline = "tf")
+bool   use15   = input.bool(true, "15M", group = G_TF, inline = "tf")
+bool   use5    = input.bool(true, "5M", group = G_TF, inline = "tf")
+bool   use1    = input.bool(false, "1M", group = G_TF, inline = "tf", tooltip = "Which timeframes add zones to the map. 1M zones are off by default (many and short-lived); 1M structure and CISD still run.")
+bool   useF    = input.bool(true, "FVG / IFVG", group = G_TF, inline = "zk")
+bool   useOB   = input.bool(true, "Order blocks", group = G_TF, inline = "zk")
+bool   useSD   = input.bool(true, "Supply / demand", group = G_TF, inline = "zk")
+int    mSwing  = input.int(3, "HTF swing pivot length (4H … 5M)", minval = 1, maxval = 10, group = G_TF, tooltip = "A swing is confirmed N bars of its timeframe after the swing bar (on 4H with N = 3: 12 hours later). Structure (MSS / BOS) uses only confirmed swings.")
+int    swing1  = input.int(5, "1M swing pivot length (structure and 1M pools)", minval = 1, maxval = 20, group = G_TF)
+float  zDisp   = input.float(1.0, "Displacement: body ≥ x × ATR(14) and ≥ 50% of the range", minval = 0.1, step = 0.1, group = G_TF, tooltip = "The middle candle of an FVG must be a displacement candle. Order blocks and supply / demand bases come only from such a leg, and only if the leg also broke structure within 3 bars.")
+float  zFvgAtr = input.float(0.3, "FVG size ≥ x × ATR(14)", minval = 0.0, step = 0.05, group = G_TF)
+int    zLife   = input.int(60, "A zone expires after N bars of its timeframe", minval = 3, maxval = 500, group = G_TF)
+int    zCap    = input.int(6, "Zones kept per timeframe (lookback)", minval = 1, maxval = 20, group = G_TF, tooltip = "Oldest first out. An FVG closed through on its own timeframe becomes an IFVG of the other polarity; an OB / S/D zone closed through is invalidated.")
+int    keepInv = input.int(60, "Invalidated zones stay (grey ✗) for N chart bars", minval = 0, maxval = 500, group = G_TF)
 
-string G_SC = "Score 0-100 (weighted · NOT a probability)"
-int    hqMin   = input.int(70, "HIGH QUALITY from", minval = 0, maxval = 100, group = G_SC, inline = "cl")
-int    devMin  = input.int(50, "DEVELOPING from", minval = 0, maxval = 100, group = G_SC, inline = "cl", tooltip = "Only a complete chain (sweep → 5M MSS → 5M zone → return → 1M CISD) with a score ≥ HIGH QUALITY gives an entry candidate. DEVELOPING = the zone is armed and the score so far is ≥ this: information, never an entry.")
-int    ctExtra = input.int(10, "Countertrend needs + N points", minval = 0, maxval = 50, group = G_SC, tooltip = "Countertrend = against BOTH the 30M and the 15M bias. Marked CT.")
-int    wHtf  = input.int(20, "Weights: HTF", minval = 0, maxval = 50, group = G_SC, inline = "w1")
-int    wLiq  = input.int(10, "liquidity", minval = 0, maxval = 50, group = G_SC, inline = "w1")
-int    wSw   = input.int(10, "sweep", minval = 0, maxval = 50, group = G_SC, inline = "w1")
-int    wMss  = input.int(15, "MSS", minval = 0, maxval = 50, group = G_SC, inline = "w2")
-int    wDsp  = input.int(10, "displacement", minval = 0, maxval = 50, group = G_SC, inline = "w2")
-int    wZn   = input.int(10, "FVG/IFVG", minval = 0, maxval = 50, group = G_SC, inline = "w2")
-int    wOb   = input.int(5, "OB", minval = 0, maxval = 50, group = G_SC, inline = "w3")
-int    wCisd = input.int(10, "CISD", minval = 0, maxval = 50, group = G_SC, inline = "w3")
-int    wLoc  = input.int(5, "location", minval = 0, maxval = 50, group = G_SC, inline = "w3")
-int    wSes  = input.int(5, "session", minval = 0, maxval = 50, group = G_SC, inline = "w3", tooltip = "Score = 100 × Σ(weight × quality) / Σ(weights), then the ES points. HTF: half 30M bias, half 15M bias (or a 15M zone formed before the sweep, counted once). Location: discount of the 15M range for longs, premium for shorts.")
-string kzA   = input.session("0930-1130", "Prime windows (New York): AM", group = G_SC, inline = "kz")
-string kzB   = input.session("0200-0500", "London", group = G_SC, inline = "kz", tooltip = "Session factor: full inside these windows, half inside 09:30-16:00 New York, none otherwise.")
+string G_Q = "Quality filter (points)"
+int    hiMin   = input.int(6, "HIGH from", minval = 1, maxval = 12, group = G_Q, inline = "q")
+int    medMin  = input.int(4, "MEDIUM from", minval = 0, maxval = 12, group = G_Q, inline = "q", tooltip = "Points: formation 0-6 (displacement 1.5× / 2.2× the threshold +1 / +2, body ≥ 75% of range +1, gap ≥ 2× the minimum +1, the leg took a swing first +1, OB / S/D from an MSS +1) · +1 structure confirmed (OB / S/D always, FVG if its timeframe breaks structure the same way within 4 bars) · +1 fresh, −1 traded past its midpoint · +1 4H / 1H · +1 inside a higher-timeframe zone of the same side.")
+bool   showLow = input.bool(false, "Show LOW zones", group = G_Q)
+bool   showMit = input.bool(true, "Show mitigated zones (dashed)", group = G_Q)
+bool   showInv = input.bool(true, "Show invalidated zones (grey ✗)", group = G_Q)
+int    maxDraw = input.int(14, "Max zones drawn (nearest to price first)", minval = 1, maxval = 60, group = G_Q)
 
-string G_ZN = "HTF zones & structure (15M · 5M)"
-int    zSwing  = input.int(3, "Swing pivot length", minval = 1, maxval = 10, group = G_ZN)
-float  zDisp   = input.float(1.0, "FVG middle bar: body ≥ x × ATR (displacement)", minval = 0.1, step = 0.1, group = G_ZN)
-float  zFvgAtr = input.float(0.3, "FVG size ≥ x × ATR (no tiny gaps)", minval = 0.0, step = 0.05, group = G_ZN)
-int    zLife   = input.int(48, "A zone expires after N bars of its timeframe", minval = 3, maxval = 500, group = G_ZN, tooltip = "Zones are also removed when fully filled or closed through (an FVG closed through becomes an IFVG of the other side).")
-bool   show15  = input.bool(true, "Draw 15M zones", group = G_ZN, inline = "zd")
-bool   show5   = input.bool(true, "5M zones", group = G_ZN, inline = "zd")
+string G_ST = "Structure, CISD & events"
+bool   mk4     = input.bool(true, "Markers: 4H", group = G_ST, inline = "mk")
+bool   mk1h    = input.bool(true, "1H", group = G_ST, inline = "mk")
+bool   mk30    = input.bool(false, "30M", group = G_ST, inline = "mk")
+bool   mk15    = input.bool(true, "15M", group = G_ST, inline = "mk")
+bool   mk5     = input.bool(true, "5M", group = G_ST, inline = "mk")
+bool   mk1     = input.bool(true, "1M", group = G_ST, inline = "mk", tooltip = "MSS / BOS markers: a dotted line from the broken swing to the bar that closed beyond it. Drawn when that bar of its timeframe has closed.")
+bool   showBos = input.bool(false, "Also BOS (not only MSS)", group = G_ST)
+float  mkDisp  = input.float(1.0, "1M MSS shown only with displacement ≥ x × ATR", minval = 0.0, step = 0.1, group = G_ST)
+bool   cisd15  = input.bool(true, "CISD labels: 15M", group = G_ST, inline = "cd")
+bool   cisd5   = input.bool(false, "5M", group = G_ST, inline = "cd")
+int    cisdRun = input.int(2, "CISD: opposite run of ≥ N candles", minval = 1, maxval = 10, group = G_ST, tooltip = "CISD (change in state of delivery): a close beyond the OPEN of the first candle of the latest run of opposite candles, when that run made the N-bar low (bullish) or high (bearish).")
+int    cisdLook = input.int(10, "CISD: the run made the N-bar extreme", minval = 2, maxval = 100, group = G_ST)
+bool   showEv  = input.bool(true, "Link: graded sweep → 5M MSS / BOS", group = G_ST, tooltip = "Drawn when a 5M structure break follows a graded 1M sweep and its leg starts at the swept extreme. A connection on the map, not an entry.")
+int    brkWin  = input.int(60, "… within N 1m bars of the sweep", minval = 5, maxval = 300, group = G_ST)
+float  connAtr = input.float(0.5, "… 5M leg starts within x × 5M ATR of the sweep extreme", minval = 0.0, step = 0.05, group = G_ST)
+bool   showRx  = input.bool(true, "1M CISD inside a 5M-or-higher zone (reaction)", group = G_ST)
+int    mkMax   = input.int(60, "Markers kept on the chart", minval = 10, maxval = 300, group = G_ST)
 
-string G_B = "HTF bias (30M · 15M)"
-int    pivotLen     = input.int(3, "Swing pivot length", minval = 1, maxval = 10, group = G_B)
-int    staleBars    = input.int(20, "Stale BOS after M bars (structure score halved)", minval = 1, group = G_B)
-int    emaFastLen   = input.int(20, "Trend EMAs: fast", minval = 1, group = G_B, inline = "e")
-int    emaSlowLen   = input.int(50, "slow", minval = 2, group = G_B, inline = "e")
-int    atrLen       = input.int(14, "ATR", minval = 1, group = G_B, inline = "e")
-float  trendAtrMult = input.float(1.0, "Trend normaliser: x × ATR", minval = 0.1, step = 0.1, group = G_B)
-float  dispMult     = input.float(1.2, "HTF BOS displacement: body ≥ x × ATR (recorded only)", minval = 0.1, step = 0.1, group = G_B)
-float  wStruct      = input.float(0.70, "Structure weight", minval = 0.0, step = 0.05, group = G_B, inline = "bw")
-float  wTrend       = input.float(0.30, "trend weight", minval = 0.0, step = 0.05, group = G_B, inline = "bw")
-float  thr          = input.float(0.25, "BULL / BEAR from |bias| ≥", minval = 0.0, maxval = 1.0, step = 0.05, group = G_B, tooltip = "bias = (structure weight × s + trend weight × t) / sum, in -1..+1. s: +1 after a BOS up, -1 after a BOS down, halved when stale, 0 when a newer swing contradicts it. t: EMA spread / ATR, clipped.")
+string G_CF = "Confluence"
+bool   showConf = input.bool(true, "Highlight confluence (gold)", group = G_CF, tooltip = "Overlap of zones of different timeframes on the same side, or a zone with a significant level (session level, PDH/PDL, EQH/EQL, 15M / 1H / 4H swing liquidity) inside or near it. It shows where things line up, not what to do.")
+float  confAtr  = input.float(0.25, "A level counts within x × the zone's ATR", minval = 0.0, step = 0.05, group = G_CF)
+int    maxConf  = input.int(4, "Max confluence areas drawn", minval = 1, maxval = 10, group = G_CF)
 
-string G_ES = "ES confirmation (intermarket factor)"
-bool   useEs   = input.bool(true, "Use ES as a confluence factor", group = G_ES, tooltip = "ES is read with request.security: last CLOSED bar of the same timeframe (one bar behind, by design: no repaint). It adds or removes score points; it never creates an entry and never changes stops or targets.")
-string esSym   = input.symbol("CME_MINI:ES1!", "ES symbol", group = G_ES)
-int    esNeed  = input.int(3, "ES score needed (of 5)", minval = 1, maxval = 5, group = G_ES, tooltip = "5 checks, each +1 bullish / -1 bearish: VWAP side, MSS state, HH-HL / LH-LL, a recent liquidity event (PDH/PDL, ORH/ORL), a recent displacement.")
-int    esBars  = input.int(15, "Recent = within N bars", minval = 2, maxval = 120, group = G_ES)
-int    esSwing = input.int(3, "Swing pivot length", minval = 1, maxval = 10, group = G_ES)
-int    esHiLen = input.int(20, "Divergence: new high / low of N bars", minval = 5, maxval = 200, group = G_ES)
-float  esDisp  = input.float(1.2, "Displacement: body ≥ x × ATR(14)", minval = 0.3, step = 0.1, group = G_ES)
-bool   esBlock = input.bool(true, "Hold back an entry when ES is strongly against it", group = G_ES, tooltip = "Strongly against = ES score of -N or worse for that direction.")
-int    esPlus  = input.int(5, "Score points: ES confirms", minval = 0, maxval = 20, group = G_ES)
-int    esMinus = input.int(8, "Score points: ES against (half for a divergence)", minval = 0, maxval = 30, group = G_ES)
-
-string G_SES = "Sessions & opening range (New York time, DST handled)"
+string G_SES = "Sessions & levels"
+string sTz       = input.string("America/New_York", "Session timezone", options = ["America/New_York", "America/Chicago", "Europe/London", "UTC", "Africa/Casablanca"], group = G_SES, tooltip = "The session windows below are read in this timezone (DST handled).")
 string sessAsia  = input.session("1800-0200", "Asia", group = G_SES)
 string sessLon   = input.session("0200-0800", "London", group = G_SES)
 string sessNY    = input.session("0930-1600", "New York", group = G_SES)
-string sessON    = input.session("1800-0930", "Overnight", group = G_SES)
-string sessOR    = input.session("0930-0945", "NY opening range (its length = the OR duration)", group = G_SES, tooltip = "The range forms live during this window and is fixed from its end. 0930-0935 = 5 min, 0930-1000 = 30 min, 0930-1030 = 60 min.")
-bool   showOR    = input.bool(true, "Draw ORH / ORL", group = G_SES, inline = "or")
-bool   showORMid = input.bool(true, "midpoint", group = G_SES, inline = "or")
-color  orCol     = input.color(#42a5f5, "", group = G_SES, inline = "or")
-int    orDays    = input.int(3, "Days of OR lines kept", minval = 1, maxval = 20, group = G_SES)
+string sessON    = input.session("1800-0930", "Overnight (ON H / L)", group = G_SES)
+string sessOR    = input.session("0930-0945", "NY opening range (its length = the OR duration)", group = G_SES, tooltip = "Default 15 minutes. The range is drawn live (dashed box) during the window and frozen from its end. 0930-0935 = 5 min, 0930-1000 = 30 min, 0930-1030 = 60 min.")
+bool   showDev   = input.bool(true, "Developing ranges (Asia, London, OR)", group = G_SES)
+int    lvlKeep   = input.int(1, "Sessions of levels kept", minval = 1, maxval = 5, group = G_SES, tooltip = "1 = only the latest Asia / London / OR / ON / day. More keeps the earlier ones (faded, no label).")
+bool   lvPD      = input.bool(true, "PDH / PDL", group = G_SES, inline = "l1")
+bool   lvPDC     = input.bool(true, "PDC", group = G_SES, inline = "l1")
+bool   lvPW      = input.bool(false, "PWH / PWL", group = G_SES, inline = "l1")
+bool   lvON      = input.bool(true, "ON H / L", group = G_SES, inline = "l2")
+bool   lvAsia    = input.bool(true, "Asia H / L", group = G_SES, inline = "l2")
+bool   lvLon     = input.bool(true, "London H / L", group = G_SES, inline = "l2")
+bool   lvOR      = input.bool(true, "ORH / ORL", group = G_SES, inline = "l3")
+bool   lvMid     = input.bool(true, "OR mid", group = G_SES, inline = "l3")
+bool   show30R   = input.bool(true, "30M dealing range (H / L / EQ)", group = G_SES, inline = "l3")
 string myClock   = input.string("Auto · Africa/Casablanca", "My clock (labels and dashboard)", options = ["Auto · Africa/Casablanca", "New York", "Fixed UTC+0", "Fixed UTC+1"], group = G_SES)
 
 string G_POOL = "Liquidity: pools & sweeps"
-int    swingLen1     = input.int(5, "1M swing pivot length", minval = 1, maxval = 20, group = G_POOL)
-int    swingLen5     = input.int(3, "5M swing pivot length", minval = 1, maxval = 20, group = G_POOL)
-int    localLen      = input.int(2, "Local swing pivot length", minval = 1, maxval = 10, group = G_POOL)
-int    localMax      = input.int(3, "Local swing pools per side (0 = off)", minval = 0, maxval = 10, group = G_POOL)
-int    localAge      = input.int(60, "Local pool max age (bars)", minval = 5, maxval = 500, group = G_POOL)
-int    maxSwingPools = input.int(6, "Max plain swing pools per side", minval = 1, maxval = 30, group = G_POOL)
+bool   useHtfSw      = input.bool(true, "Swing liquidity of 15M / 1H / 4H", group = G_POOL, tooltip = "The last confirmed 15M, 1H and 4H swing high and low become buy-side / sell-side liquidity until traded through.")
+int    maxSwingPools = input.int(6, "Max plain 1M / 5M swing pools per side", minval = 1, maxval = 30, group = G_POOL)
 int    maxAge1       = input.int(390, "1M swing pool max age (bars)", minval = 10, group = G_POOL)
 int    maxAge5       = input.int(1440, "5M swing / EQ pool max age (bars)", minval = 10, group = G_POOL)
 int    eqTicks       = input.int(2, "Equal H/L tolerance: ticks", minval = 0, group = G_POOL, inline = "eq")
@@ -97,7 +95,7 @@ float  penAtr        = input.float(0.05, "or x × ATR", minval = 0.0, step = 0.0
 int    reclaimBars   = input.int(3, "Valid sweep: reclaim close within N bars", minval = 0, group = G_POOL)
 float  wickMin       = input.float(0.40, "Rejection wick ≥ share of range", minval = 0.0, maxval = 1.0, step = 0.05, group = G_POOL, tooltip = "OR the reclaim bar closes in the favourable half of its range.")
 float  minRvol       = input.float(1.0, "Valid sweep: RVOL ≥ (0 = off)", minval = 0.0, step = 0.1, group = G_POOL)
-int    failBars      = input.int(10, "Failed breakout: reclaim within N bars (later = breakout)", minval = 1, group = G_POOL, tooltip = "No reclaim close within N bars = a genuine BREAKOUT (acceptance), never a sweep.")
+int    failBars      = input.int(10, "Failed breakout: reclaim within N bars (later = breakout)", minval = 1, group = G_POOL)
 float  strongDepth   = input.float(1.0, "Strong sweep: depth ≤ x × session ATR", minval = 0.1, step = 0.05, group = G_POOL, inline = "sd")
 int    strongRecl    = input.int(3, "reclaim ≤ N", minval = 0, maxval = 10, group = G_POOL, inline = "sd")
 float  maxDepth      = input.float(1.75, "Acceptable sweep: depth ≤ x × session ATR", minval = 0.1, step = 0.05, group = G_POOL, inline = "ad")
@@ -105,142 +103,162 @@ int    maxRecl       = input.int(8, "reclaim ≤ N", minval = 1, maxval = 10, gr
 int    rvolDays      = input.int(20, "RVOL: sessions per minute-of-day", minval = 2, maxval = 60, group = G_POOL)
 int    rvolMinSamp   = input.int(5, "RVOL: min sessions before use", minval = 1, maxval = 60, group = G_POOL)
 
-string G_RK = "Risk & targets"
-int    stopTicks  = input.int(2, "Stop buffer: ticks", minval = 0, group = G_RK, inline = "sb")
-float  stopAtr    = input.float(0.10, "or x × ATR", minval = 0.0, step = 0.01, group = G_RK, inline = "sb")
-float  maxRAtr    = input.float(3.0, "Skip if risk > x × session ATR", minval = 0.1, step = 0.1, group = G_RK)
-float  minRAtr    = input.float(0.4, "Skip if risk < x × session ATR (stop inside the noise)", minval = 0.0, step = 0.05, group = G_RK)
-float  tp1R       = input.float(1.5, "TP1 (R)", minval = 0.5, step = 0.25, group = G_RK, tooltip = "Or the nearest pool if it lies between TP1 and TP2 R.")
-float  tp2R       = input.float(2.0, "TP2: nearest pool at least x R (else x R)", minval = 1.0, step = 0.25, group = G_RK)
-float  minRoomR   = input.float(1.5, "No entry if the nearest opposing pool is closer than x R", minval = 0.0, step = 0.25, group = G_RK)
-float  riskUsd    = input.float(100, "Risk per trade ($)", minval = 1, step = 10, group = G_RK)
-int    maxQty     = input.int(5, "Max contracts", minval = 1, maxval = 50, group = G_RK)
-float  pointValue = input.float(2.0, "$ per point per contract (MNQ = 2)", minval = 0.1, step = 0.1, group = G_RK)
-
-string G_ENG = "Trade management"
-bool   sessFilter   = input.bool(true, "Entries only inside these hours", group = G_ENG, inline = "ss")
-string sigSess      = input.session("0930-1600", "", group = G_ENG, inline = "ss", tooltip = "New York time. Setups still build outside; only the entry is held back.")
-bool   oneAtATime   = input.bool(true, "One trade at a time", group = G_ENG)
-string freeAfter    = input.string("TP1 or stop (fast)", "Ready for the next entry after", options = ["TP1 or stop (fast)", "TP2, stop or break-even (whole trade)"], group = G_ENG)
-bool   fastFree     = freeAfter == "TP1 or stop (fast)"
-int    stopCool     = input.int(20, "After a stop: no entry in the same direction for N bars", minval = 0, maxval = 240, group = G_ENG)
-int    maxLossRow   = input.int(2, "No more entries for the day after N stops in a row", minval = 0, maxval = 10, group = G_ENG)
-int    maxTradeBars = input.int(60, "An open trade times out after N bars", minval = 5, maxval = 500, group = G_ENG)
-
 string G_D = "Display"
-bool   showTable   = input.bool(true, "Dashboard (bottom left)", group = G_D, inline = "db")
+string dbMode      = input.string("Full", "Dashboard (bottom left)", options = ["Full", "Collapsed", "Off"], group = G_D, inline = "db")
 string dbSize      = input.string("Small", "", options = ["Tiny", "Small", "Normal"], group = G_D, inline = "db")
-bool   rBias       = input.bool(true, "BIAS", group = G_D, inline = "r1")
-bool   rStruct     = input.bool(true, "STRUCT", group = G_D, inline = "r1")
-bool   rLiq        = input.bool(true, "LIQ", group = G_D, inline = "r1")
-bool   rZone       = input.bool(true, "ZONE", group = G_D, inline = "r1")
-bool   rCisd       = input.bool(true, "CISD", group = G_D, inline = "r2")
-bool   rEs         = input.bool(true, "ES", group = G_D, inline = "r2")
-bool   rSetup      = input.bool(true, "SETUP", group = G_D, inline = "r2")
-bool   rStatus     = input.bool(true, "STATUS", group = G_D, inline = "r2")
-bool   rTrade      = input.bool(true, "TRADE", group = G_D, inline = "r2")
-color  bullCol     = input.color(#26a69a, "Bullish", group = G_D, inline = "c")
-color  bearCol     = input.color(#ef5350, "Bearish", group = G_D, inline = "c")
-color  neuCol      = input.color(#9598a1, "Neutral", group = G_D, inline = "c")
-bool   showPools   = input.bool(true, "Key levels: nearest pools", group = G_D, inline = "pl")
+bool   showPools   = input.bool(true, "Liquidity lines: EQH / EQL and 15M / 1H / 4H swings", group = G_D, inline = "pl")
 int    nPoolsDraw  = input.int(3, "per side", minval = 1, maxval = 10, group = G_D, inline = "pl")
-bool   showSwingPl = input.bool(false, "Also draw plain 1M / 5M swing pools", group = G_D)
+bool   showSwingPl = input.bool(false, "Also plain 1M / 5M swing pools", group = G_D)
 bool   showSweeps  = input.bool(true, "Label graded sweeps", group = G_D, inline = "sw")
 bool   showBo      = input.bool(false, "breakouts", group = G_D, inline = "sw")
-bool   showSignals = input.bool(true, "Entry candidates with entry / stop / targets", group = G_D)
-bool   showSkips   = input.bool(false, "Mark rejected / ended setups (✗, tap for the reason)", group = G_D)
-bool   showRange   = input.bool(false, "Plot the 15M dealing range", group = G_D)
-bool   showVwap    = input.bool(false, "Plot VWAP", group = G_D, inline = "vw")
-string vwapMode    = input.string("RTH (09:30)", "", options = ["RTH (09:30)", "Globex (18:00)"], group = G_D, inline = "vw")
-bool   alertSignals = input.bool(true, "alert(): HIGH QUALITY entry candidates", group = G_D, tooltip = "Create ONE alert with 'Any alert() function call'. Every alert carries the setup ID and fires once, on a closed bar.")
-bool   alertDev    = input.bool(true, "alert(): DEVELOPING setups (once per setup ID)", group = G_D)
-
-var core.V2Params v2P = core.V2Params.new(strongDepth = strongDepth, maxDepth = maxDepth, strongReclaim = strongRecl, maxReclaim = maxRecl, wickMin = wickMin, stopTicks = stopTicks, stopAtr = stopAtr, minRAtr = minRAtr, maxRAtr = maxRAtr, tp1R = tp1R, tp2R = tp2R, minRoomR = minRoomR, pointValue = pointValue, riskUsd = riskUsd, maxQty = maxQty)
-var core.V4Params v4P = core.V4Params.new(brkWin, connAtr, dispMin, zFvgAtr, zoneWait, retWin, cisdWin, cisdBody, rearmMax, array.from(wHtf, wLiq, wSw, wMss, wDsp, wZn, wOb, wCisd, wLoc, wSes))
+float  lblMerge    = input.float(0.5, "Merge level labels closer than x × 1m ATR", minval = 0.0, step = 0.1, group = G_D)
+color  bullCol     = input.color(#26a69a, "Bullish", group = G_D, inline = "c1")
+color  bearCol     = input.color(#ef5350, "Bearish", group = G_D, inline = "c1")
+color  neuCol      = input.color(#9598a1, "Neutral", group = G_D, inline = "c1")
+color  cFvg        = input.color(#5c7cfa, "FVG", group = G_D, inline = "c2")
+color  cIfvg       = input.color(#cc5de8, "IFVG", group = G_D, inline = "c2")
+color  cOb         = input.color(#ff922b, "OB", group = G_D, inline = "c2")
+color  cSd         = input.color(#20c997, "S/D", group = G_D, inline = "c2")
+color  cConf       = input.color(#fab005, "Confluence", group = G_D, inline = "c2")
+color  cDay        = input.color(#ced4da, "Day / week", group = G_D, inline = "c3")
+color  cOn         = input.color(#868e96, "ON", group = G_D, inline = "c3")
+color  cAsia       = input.color(#f783ac, "Asia", group = G_D, inline = "c3")
+color  cLon        = input.color(#4dabf7, "London", group = G_D, inline = "c3")
+color  cOr         = input.color(#66d9e8, "OR", group = G_D, inline = "c3")
 
 // ═══════════════════════════════ CHART GUARD ══════════════════════════════
 int  chartSec = timeframe.in_seconds()
 bool execTf   = timeframe.period == "1"
-bool viewMode = not execTf
 if timeframe.isseconds or timeframe.isticks
-    runtime.error("MNQ Engine needs a 1-minute chart (seconds and tick charts are not supported). Switch to 1m MNQ1!.")
-if viewMode and not allowView
-    runtime.error("MNQ Engine needs a 1-minute chart. This chart is " + timeframe.period + ". Switch to 1m MNQ1!, or turn on 'Above 1m: view-only mode'.")
+    runtime.error("MNQ Map needs a minute chart or higher (seconds and tick charts are not supported). Use 1m MNQ1!.")
 if not allowOtherSymbol and syminfo.root != "MNQ"
-    runtime.error("MNQ Engine needs MNQ1! (this chart is " + syminfo.tickerid + "). For testing only, turn on 'Allow a non-MNQ symbol'.")
+    runtime.error("MNQ Map is made for MNQ1! (this chart is " + syminfo.tickerid + "). For testing only, turn on 'Allow a non-MNQ symbol'.")
 
-// ═══════════════════════════════ HTF REQUESTS (8 in total) ════════════════
+// ═══════════════════════════════ HTF REQUESTS (9 in total) ════════════════
 // Every library feed returns x[1] and is requested with lookahead_on (the expr[1] + lookahead_on
 // pattern): only CLOSED HTF bars are used, and history never changes. A feed below the chart
 // timeframe is requested on the chart's own timeframe and masked to na (never shown).
+bool ok4  = chartSec <= 14400
+bool ok1h = chartSec <= 3600
 bool ok30 = chartSec <= 1800
 bool ok15 = chartSec <= 900
 bool ok5  = chartSec <= 300
 bool okD  = chartSec <= 86400
 bool okW  = chartSec <= 604800
 var core.HtfState naState = core.HtfState.new()
-var core.HtfZones naZ     = core.HtfZones.new()
+var core.MapF     naMap   = core.MapF.new()
 getHtf(simple string tf) =>
-    [b, s, t, st, ev, lv, ft, bs, ld, lc, sk, ct, sh, sw, ot, cl] = request.security(syminfo.tickerid, tf, core.htfEngine(pivotLen, staleBars, emaFastLen, emaSlowLen, atrLen, trendAtrMult, dispMult, wStruct, wTrend, true), lookahead = barmerge.lookahead_on)
+    [b, s, t, st, ev, lv, ft, bs, ld, lc, sk, ct, sh, sw, ot, cl] = request.security(syminfo.tickerid, tf, core.htfEngine(mSwing, 20, 20, 50, 14, 1.0, 1.2, 0.7, 0.3, true), lookahead = barmerge.lookahead_on)
     core.HtfState.new(b, s, t, st, ev, lv, ft, bs, ld, lc, sk, ct, sh, sw, ot, cl)
-getZ(simple string tf) =>
-    [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9] = request.security(syminfo.tickerid, tf, core.zoneFeed(zSwing, zDisp, zFvgAtr, zLife), lookahead = barmerge.lookahead_on)
-    core.HtfZones.new(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, timeframe.in_seconds(tf) * 1000)
-core.HtfState h30r = getHtf(ok30 ? "30" : timeframe.period)
-core.HtfState h15r = getHtf(ok15 ? "15" : timeframe.period)
-core.HtfZones z15r = getZ(ok15 ? "15" : timeframe.period)
-core.HtfZones z5r  = getZ(ok5 ? "5" : timeframe.period)
-core.HtfState h30  = ok30 ? h30r : naState
-core.HtfState h15  = ok15 ? h15r : naState
-core.HtfZones z15  = ok15 ? z15r : naZ
-core.HtfZones z5   = ok5 ? z5r : naZ
-[ph5, pl5, pt5, tc5r] = request.security(syminfo.tickerid, ok5 ? "5" : timeframe.period, core.swingFeed(swingLen5), lookahead = barmerge.lookahead_on)
-[pdhr, pdlr, pdor, pdcr] = request.security(syminfo.tickerid, okD ? "D" : timeframe.period, core.prevBarRange(), lookahead = barmerge.lookahead_on)
-[pwhr, pwlr, pwor, pwcr] = request.security(syminfo.tickerid, okW ? "W" : timeframe.period, core.prevBarRange(), lookahead = barmerge.lookahead_on)
-// ES intermarket feed: last CLOSED bar of the same timeframe, expr[1] + lookahead_on.
-[esSt, esVs, esHh, esLv, esLDir, esLAge, esMAge, esDDir, esDAge, esNh, esNl, esT] = request.security(esSym, timeframe.period, core.imFeed(esSwing, esHiLen, vwapMode == "RTH (09:30)", esDisp), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
-int   tc5 = ok5 ? tc5r : na
+getMap(simple string tf) =>
+    [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, e0] = request.security(syminfo.tickerid, tf, core.mapFeed(mSwing, zDisp, zFvgAtr, cisdRun, cisdLook, 1), lookahead = barmerge.lookahead_on)
+    core.MapF.new(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, e0, timeframe.in_seconds(tf) * 1000)
+// The chart's own 1M layer: the same feed, called directly on the chart (this bar, off = 0). No request.
+getMap1() =>
+    [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, e0] = core.mapFeed(swing1, zDisp, zFvgAtr, cisdRun, cisdLook, 0)
+    core.MapF.new(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, e0, 60000)
+core.HtfState h4r  = getHtf(ok4 ? "240" : timeframe.period)
+core.HtfState h1r  = getHtf(ok1h ? "60" : timeframe.period)
+core.MapF     m4r  = getMap(ok4 ? "240" : timeframe.period)
+core.MapF     m1hr = getMap(ok1h ? "60" : timeframe.period)
+core.MapF     m30r = getMap(ok30 ? "30" : timeframe.period)
+core.MapF     m15r = getMap(ok15 ? "15" : timeframe.period)
+core.MapF     m5r  = getMap(ok5 ? "5" : timeframe.period)
+core.MapF     m1r  = getMap1()
+core.HtfState h4   = ok4 ? h4r : naState
+core.HtfState h1h  = ok1h ? h1r : naState
+core.MapF     f4   = ok4 ? m4r : naMap
+core.MapF     f1h  = ok1h ? m1hr : naMap
+core.MapF     f30  = ok30 ? m30r : naMap
+core.MapF     f15  = ok15 ? m15r : naMap
+core.MapF     f5   = ok5 ? m5r : naMap
+core.MapF     f1   = execTf ? m1r : naMap
+[pdhr, pdlr, pdcr, pdor, pdtr] = request.security(syminfo.tickerid, okD ? "D" : timeframe.period, core.prevBarRange(), lookahead = barmerge.lookahead_on)
+[pwhr, pwlr, pwcr, pwor, pwtr] = request.security(syminfo.tickerid, okW ? "W" : timeframe.period, core.prevBarRange(), lookahead = barmerge.lookahead_on)
 float pdh = okD ? pdhr : na
 float pdl = okD ? pdlr : na
+float pdc = okD ? pdcr : na
 int   pdo = okD ? pdor : na
-int   pdc = okD ? pdcr : na
+int   pdt = okD ? pdtr : na
 float pwh = okW ? pwhr : na
 float pwl = okW ? pwlr : na
 int   pwo = okW ? pwor : na
-int   pwc = okW ? pwcr : na
+int   pwt = okW ? pwtr : na
+int   cls4  = core.classify(h4.bias, 0.25)
+int   cls1h = core.classify(h1h.bias, 0.25)
 
-// 30M / 15M bias classes (+1 BULL · 0 NEUTRAL · -1 BEAR)
-int c30 = core.classify(h30.bias, thr)
-int c15 = core.classify(h15.bias, thr)
-isNewTc(int tc) => not na(tc) and (na(tc[1]) or tc != tc[1])
-bool new5    = isNewTc(tc5)
-bool newD    = isNewTc(pdc)
-bool newW    = isNewTc(pwc)
-int  bTm5    = z5.bTm
-bool newBrk5 = not na(bTm5) and bTm5 != nz(bTm5[1])
+// New-value flags (computed on every bar so their history is complete). Timeframe index: 0 4H · 1 1H · 2 30M · 3 15M · 4 5M · 5 1M.
+chg(int x) => not na(x) and x != nz(x[1])
+array<core.MapF> fs = array.new<core.MapF>()
+fs.push(f4)
+fs.push(f1h)
+fs.push(f30)
+fs.push(f15)
+fs.push(f5)
+fs.push(f1)
+array<bool> nTc = array.from(chg(f4.tc), chg(f1h.tc), chg(f30.tc), chg(f15.tc), chg(f5.tc), chg(f1.tc))
+array<bool> nBk = array.from(chg(f4.bTm), chg(f1h.bTm), chg(f30.bTm), chg(f15.bTm), chg(f5.bTm), chg(f1.bTm))
+array<bool> nCd = array.from(chg(f4.cTm), chg(f1h.cTm), chg(f30.cTm), chg(f15.cTm), chg(f5.cTm), chg(f1.cTm))
+array<bool> nSh = array.from(chg(f4.shT), chg(f1h.shT), chg(f30.shT), chg(f15.shT), chg(f5.shT), chg(f1.shT))
+array<bool> nSl = array.from(chg(f4.slT), chg(f1h.slT), chg(f30.slT), chg(f15.slT), chg(f5.slT), chg(f1.slT))
+bool newD = chg(pdt)
+bool newW = chg(pwt)
 
 // ═══════════════════════════════ FORMAT HELPERS ═══════════════════════════
 string NY = "America/New_York"
-string tz = myClock == "New York" ? NY : myClock == "Fixed UTC+0" ? "UTC+0" : myClock == "Fixed UTC+1" ? "UTC+1" : "Africa/Casablanca"   // display only; sessions use New York
+string tz = myClock == "New York" ? NY : myClock == "Fixed UTC+0" ? "UTC+0" : myClock == "Fixed UTC+1" ? "UTC+1" : "Africa/Casablanca"   // display only
+int    bw = chartSec * 1000
 px(float x) => na(x) ? "n/a" : str.tostring(x, format.mintick)
 fmtN(float x) => na(x) ? "n/a" : str.tostring(x, "0.00")
 fmtT(int t) => na(t) ? "n/a" : str.format_time(t, "MM-dd HH:mm", tz)
 fmtM(int t) => na(t) ? "n/a" : str.format_time(t, "HH:mm", tz)
 dirCol(int c) => c > 0 ? bullCol : c < 0 ? bearCol : neuCol
-clsTxt(int c, bool ok) => ok ? str.split("BEAR|NEUTRAL|BULL", "|").get(c + 1) : "n/a"
-brkTxt(int cd) => (math.abs(cd) == 2 ? "MSS " : "BOS ") + (cd > 0 ? "↑" : "↓")
+clsTxt(int c) => str.split("BEAR|NEUTRAL|BULL", "|").get(nz(c) + 1)
+stTx(int st) => st == 1 ? "BULLISH" : st == -1 ? "BEARISH" : "—"
+tfName(int k) => str.split("4H,1H,30M,15M,5M,1M", ",").get(k)
+msOf(int k) => array.from(14400000, 3600000, 1800000, 900000, 300000, 60000).get(k)
 string tfLabel = chartSec % 86400 == 0 ? str.tostring(int(chartSec / 86400)) + "D" : chartSec % 3600 == 0 ? str.tostring(int(chartSec / 3600)) + "H" : str.tostring(int(chartSec / 60)) + "m"
+
+// ═══════════════════════════════ SESSIONS ═════════════════════════════════
+hm(string s, int i) => str.tonumber(str.substring(s, i, i + 2)) * 60 + str.tonumber(str.substring(s, i + 2, i + 4))
+// A session high/low is exact only when chart bars open on the session's start and end (CME bars are
+// aligned to 18:00 New York). A session the chart cannot build exactly is left out.
+sessExact(string sess) =>
+    bool ok = false
+    int  m  = int(chartSec / 60)
+    if str.length(sess) >= 9 and m >= 1 and m < 1440
+        float a  = hm(sess, 0)
+        float b  = hm(sess, 5)
+        int   sh = sTz == NY ? 360 : 0
+        if not na(a) and not na(b)
+            ok := m == 1 or (((a + sh) % 1440) % m == 0 and ((b + sh) % 1440) % m == 0)
+    ok
+inSess(string sess) => sessExact(sess) and not na(time(timeframe.period, sess, sTz))
+// Is a timestamp inside a session window (minute of day in the session timezone)?
+inWin(int t, string sess) =>
+    float m = hour(t, sTz) * 60 + minute(t, sTz)
+    float a = hm(sess, 0)
+    float b = hm(sess, 5)
+    a <= b ? m >= a and m < b : m >= a or m < b
+bool inAsia = inSess(sessAsia)
+bool inLon  = inSess(sessLon)
+bool inNY   = inSess(sessNY)
+bool inOR   = inSess(sessOR)
+bool inON   = inSess(sessON)
+var int tAsia0 = na
+var int tLon0  = na
+var int orT0   = na
+tAsia0 := inAsia and not inAsia[1] ? time : tAsia0
+tLon0  := inLon and not inLon[1] ? time : tLon0
+orT0   := inOR and not inOR[1] ? time : orT0
 
 // ═══════════════════════════════ LIQUIDITY ENGINE ═════════════════════════
 // Series values are computed on every bar; the state machine runs only on CONFIRMED bars.
 float atr1    = ta.atr(atrLen1m)
 float atrPrev = atr1[1]
-float ph1     = ta.pivothigh(high, swingLen1, swingLen1)
-float pl1     = ta.pivotlow(low, swingLen1, swingLen1)
-int   pt1     = time[swingLen1]
-float ph2     = ta.pivothigh(high, localLen, localLen)
-float pl2     = ta.pivotlow(low, localLen, localLen)
-int   pt2     = time[localLen]
+float lblTol  = lblMerge * nz(atrPrev, 1.0)
+float lo3     = ta.lowest(low, 3)
+float hi3     = ta.highest(high, 3)
 // Session-aware ATR: max(ATR, median range of this minute over past sessions). Updated on confirmed bars.
 var float sAtr = na
 float sA      = nz(sAtr, atrPrev)
@@ -249,28 +267,11 @@ float eqTol   = math.max(eqTicks * syminfo.mintick, eqAtr * atrPrev)
 int   mod     = hour(time, NY) * 60 + minute(time, NY)
 bool  dayRoll = chartSec >= 86400 or timeframe.change("D")
 
-// A session high/low is exact only when chart bars open on the session's start and end (CME
-// bars are aligned to 18:00 New York). A session the chart cannot build exactly is left out.
-sessExact(string sess) =>
-    bool ok = false
-    int  m  = int(chartSec / 60)
-    if str.length(sess) >= 9 and m >= 1 and m < 1440
-        float a = str.tonumber(str.substring(sess, 0, 2)) * 60 + str.tonumber(str.substring(sess, 2, 4))
-        float b = str.tonumber(str.substring(sess, 5, 7)) * 60 + str.tonumber(str.substring(sess, 7, 9))
-        if not na(a) and not na(b)
-            ok := ((a + 360) % 1440) % m == 0 and ((b + 360) % 1440) % m == 0
-    ok
-inSess(string sess) => sessExact(sess) and not na(time(timeframe.period, sess, NY))
-bool  inAsia = inSess(sessAsia)
-bool  inLon  = inSess(sessLon)
-bool  inNY   = inSess(sessNY)
-bool  inOR   = inSess(sessOR)
-bool  inON   = inSess(sessON)
-
 var array<core.Pool>       highPools = array.new<core.Pool>()
 var array<core.Pool>       lowPools  = array.new<core.Pool>()
 var array<core.SweepEvent> pending   = array.new<core.SweepEvent>()
-array<core.SweepEvent>     revNow    = array.new<core.SweepEvent>()   // sweeps resolved on this bar (reversal candidates)
+var array<core.SweepEvent> lastSw    = array.new<core.SweepEvent>(2)   // latest graded sweep: 0 lows swept, 1 highs swept
+var array<int>             swUse     = array.from(-1, -1)              // resolvedBar of a sweep already linked to a 5M break
 var core.SessionRange sAsia = core.SessionRange.new()
 var core.SessionRange sLon  = core.SessionRange.new()
 var core.SessionRange sNY   = core.SessionRange.new()
@@ -289,21 +290,234 @@ pendingIdx(int side) =>
                 idx := i
     idx
 
-// Sweep label: a graded sweep (wick beyond, close back inside, with rejection) or, optional, a breakout (no reclaim: acceptance).
+// Sweep label: a graded sweep (wick beyond, close back inside, with rejection) or, optional, a breakout (no reclaim: acceptance). Returns the grade.
 handleResolved(core.SweepEvent e) =>
-    [g2, gt2] = core.sweepGrade(e, v2P)
+    [g2, gt2] = core.sweepGrade(e, strongDepth, maxDepth, strongRecl, maxRecl, wickMin)
     bool show = e.cls <= 3 ? showSweeps and g2 >= 1 : showBo and e.cls == 4
     if show
         bool  up  = e.dir == 1
         color col = e.cls == 4 ? neuCol : color.new(up ? bullCol : bearCol, g2 == 2 ? 0 : 40)
         line.new(e.extremeTime, e.level, time, e.level, xloc = xloc.bar_time, color = color.new(col, 30), style = line.style_dotted)
-        label.new(time, e.extreme, (e.cls == 4 ? "→ breakout " : (up ? "SSL swept " : "BSL swept ") + (g2 == 2 ? "✓" : "~")) + "\n" + e.pools, xloc = xloc.bar_time, style = up ? label.style_label_up : label.style_label_down, color = color(na), textcolor = col, size = size.tiny, tooltip = (e.cls <= 3 ? gt2 + "\n\n" : "") + e.reason + "\nID " + e.id + "\nDecided at the close of the " + fmtT(e.resolvedTime) + " bar")
-    true
+        label.new(time, e.extreme, (e.cls == 4 ? "→ breakout " : (up ? "SSL swept " : "BSL swept ") + (g2 == 2 ? "✓" : "~")) + "\n" + e.pools, xloc = xloc.bar_time, style = up ? label.style_label_up : label.style_label_down, color = color(na), textcolor = col, size = size.tiny, tooltip = (e.cls <= 3 ? gt2 + "\n\n" : "") + e.reason + "\nDecided at the close of the " + fmtT(e.resolvedTime) + " bar. A liquidity event on the map, not an entry.")
+    g2
 
 addLevel(core.SessionRange s, int kind) =>
     core.addLevelPool(highPools, s.hi, 1, kind, s.hiTime, bar_index, close)
     core.addLevelPool(lowPools, s.lo, -1, kind, s.loTime, bar_index, close)
 
+// ═══════════════════════════════ NAMED LEVELS ═════════════════════════════
+// cat: 0 day · 1 week · 2 overnight · 3 Asia · 4 London · 5 opening range. side: +1 high, -1 low, 0 close / mid (never "taken").
+type Lvl
+    string nm
+    float  price
+    int    side
+    int    t0
+    int    cat
+    int    tEnd
+    int    takeT
+var array<Lvl> lvls = array.new<Lvl>()
+catCol(int cat) => array.from(cDay, cDay, cOn, cAsia, cLon, cOr).get(cat)
+// A new level of a name ends the previous one (kept faded up to lvlKeep sessions).
+addLvl(string nm, float p, int side, int t0, int cat, bool on) =>
+    if on and not na(p)
+        int n = 0
+        if lvls.size() > 0
+            for i = lvls.size() - 1 to 0
+                Lvl v = lvls.get(i)
+                if v.nm == nm
+                    v.tEnd := na(v.tEnd) ? time : v.tEnd
+                    n += 1
+                    if n >= lvlKeep
+                        lvls.remove(i)
+        lvls.push(Lvl.new(nm, p, side, t0, cat))
+    true
+
+// ═══════════════════════════════ ZONE STORE ═══════════════════════════════
+// kind: 0 FVG · 1 IFVG · 2 order block · 3 supply / demand. dir: +1 bullish (demand side), -1 bearish.
+type Zone
+    int   tf
+    int   kind
+    int   dir
+    float top
+    float bot
+    int   t0
+    int   pts
+    float atr
+    bool  asia
+    int   bar0
+    bool  conf = false
+    bool  sd   = false
+    bool  deep = false
+    int   mitT
+    int   invT
+    int   invB
+    int   evB
+var array<Zone> zones  = array.new<Zone>()
+var array<int>  lastTm = array.new<int>(36, 0)
+var array<bool> useTf  = array.from(use4, use1h, use30, use15, use5, use1)
+
+kindName(Zone z) => z.kind == 0 ? "FVG" : z.kind == 1 ? "IFVG" : z.kind == 2 ? (z.sd ? "OB+S/D" : "OB") : z.dir == 1 ? "Demand" : "Supply"
+zCol(Zone z) => z.kind == 0 ? cFvg : z.kind == 1 ? cIfvg : z.kind == 2 ? cOb : cSd
+arrowOf(Zone z) => z.kind == 3 ? "" : z.dir == 1 ? "↑" : "↓"
+// Inside a valid zone of the same side on a higher timeframe?
+hiOv(Zone z) =>
+    bool ov = false
+    for q in zones
+        ov := ov or (q.tf < z.tf and q.dir == z.dir and na(q.invT) and q.bot <= z.top and q.top >= z.bot)
+    ov
+zScore(Zone z) => z.pts + (z.conf ? 1 : 0) + (na(z.mitT) ? 1 : z.deep ? -1 : 0) + (z.tf <= 1 ? 1 : 0) + (hiOv(z) ? 1 : 0)
+grd(int sc) => sc >= hiMin ? 2 : sc >= medMin ? 1 : 0
+zShort(Zone z) => kindName(z) + arrowOf(z) + " " + px(z.bot) + "–" + px(z.top) + " " + str.split("L,M,H", ",").get(grd(zScore(z)))
+zDesc(Zone z) =>
+    int sc = zScore(z)
+    tfName(z.tf) + " " + kindName(z) + arrowOf(z) + " " + px(z.bot) + "–" + px(z.top) + " · " + (na(z.invT) ? str.split("LOW,MEDIUM,HIGH", ",").get(grd(sc)) + " (" + str.tostring(sc) + " pts)" : "invalidated " + fmtT(z.invT)) + " · " + (na(z.mitT) ? "fresh" : "mitigated " + fmtT(z.mitT)) + (z.conf ? " · structure ✓" : "") + (z.asia ? " · Asia" : "") + " · since " + fmtT(z.t0)
+
+addZone(int k, int kind, int d, float top, float bot, int t0, int pts, float atr) =>
+    bool merged = false
+    if kind == 3
+        // A supply / demand base that overlaps an order block of the same timeframe and side is drawn as one zone (OB+S/D).
+        for z in zones
+            if not merged and z.tf == k and z.kind == 2 and z.dir == d and na(z.invT) and z.bot <= top and z.top >= bot
+                z.sd   := true
+                merged := true
+    if not merged and not na(top) and not na(bot) and top > bot
+        zones.push(Zone.new(k, kind, d, top, bot, t0, nz(pts), atr, k >= 3 and inWin(t0, sessAsia), bar_index, conf = kind >= 2))
+        int n   = 0
+        int old = -1
+        for [i, z] in zones
+            n   += z.tf == k ? 1 : 0
+            old := z.tf == k and (old < 0 or z.t0 < zones.get(old).t0) ? i : old
+        if n > zCap and old >= 0
+            zones.remove(old)
+    true
+
+// New zones of one timeframe: a slot whose time is newer than the last one taken.
+captureTf(int k) =>
+    core.MapF f = fs.get(k)
+    array<float> tp = array.from(f.uFT, f.uOT, f.uST, f.dFT, f.dOT, f.dST)
+    array<float> bt = array.from(f.uFB, f.uOB, f.uSB, f.dFB, f.dOB, f.dSB)
+    array<int>   tm = array.from(f.uFTm, f.uOTm, f.uSTm, f.dFTm, f.dOTm, f.dSTm)
+    array<int>   pp = array.from(f.uFP, f.uOP, f.uSP, f.dFP, f.dOP, f.dSP)
+    array<bool>  on = array.from(useF, useOB, useSD)
+    for s = 0 to 5
+        int t = tm.get(s)
+        if not na(t) and t > lastTm.get(k * 6 + s)
+            lastTm.set(k * 6 + s, t)
+            if on.get(s % 3)
+                addZone(k, s % 3 == 0 ? 0 : s % 3 == 1 ? 2 : 3, s < 3 ? 1 : -1, tp.get(s), bt.get(s), t, pp.get(s), f.atr)
+    true
+
+// Lifecycle on a confirmed chart bar: touch = mitigated · a close of ITS timeframe beyond the far edge = an FVG
+// flips into an IFVG, an IFVG / OB / S/D is invalidated · a same-side break within 4 bars confirms an FVG / IFVG.
+stepZones() =>
+    if zones.size() > 0
+        for i = zones.size() - 1 to 0
+            Zone z = zones.get(i)
+            core.MapF f = fs.get(z.tf)
+            bool live = bar_index > z.bar0
+            if not na(z.invT)
+                if bar_index - z.invB > keepInv
+                    zones.remove(i)
+            else if time - z.t0 > zLife * msOf(z.tf)
+                zones.remove(i)
+            else
+                float mid = (z.top + z.bot) / 2
+                if live and low <= z.top and high >= z.bot
+                    z.mitT := na(z.mitT) ? time : z.mitT
+                    z.deep := z.deep or (z.dir == 1 ? low <= mid : high >= mid)
+                if live and nTc.get(z.tf) and (f.cl - (z.dir == 1 ? z.bot : z.top)) * z.dir < 0
+                    if z.kind == 0
+                        z.kind := 1
+                        z.dir  := -z.dir
+                        z.t0   := time
+                        z.mitT := na
+                        z.deep := false
+                        z.conf := false
+                        z.bar0 := bar_index
+                    else
+                        z.invT := time
+                        z.invB := bar_index
+                if not z.conf and nBk.get(z.tf) and f.bCd * z.dir > 0 and f.bTm - z.t0 <= 4 * msOf(z.tf)
+                    z.conf := true
+    true
+
+// ═══════════════════════════════ MARKERS & EVENTS ═════════════════════════
+var array<label> mkL  = array.new<label>()
+var array<line>  mkLn = array.new<line>()
+keepL(label lb) =>
+    mkL.push(lb)
+    if mkL.size() > mkMax
+        label.delete(mkL.shift())
+    lb
+keepLn(line ln) =>
+    mkLn.push(ln)
+    if mkLn.size() > mkMax
+        line.delete(mkLn.shift())
+    ln
+// Last structure marker: a break of the same kind at the same level and time on another timeframe shares its label.
+type Mk
+    label lb
+    float lv
+    int   t
+    int   d
+var Mk mm = Mk.new()
+var array<bool> mkOn = array.from(mk4, mk1h, mk30, mk15, mk5, mk1)
+
+markTf(int k) =>
+    core.MapF f = fs.get(k)
+    int  cd  = f.bCd
+    bool mss = math.abs(cd) == 2
+    if (mss or showBos) and (k < 5 or f.bDs >= mkDisp) and not na(f.bLv)
+        int  d     = cd > 0 ? 1 : -1
+        int  dd    = d * (mss ? 2 : 1)
+        bool merge = not na(mm.lb) and mm.d == dd and math.abs(mm.lv - f.bLv) <= 0.15 * f.atr and math.abs(f.bTm - mm.t) <= msOf(k)
+        if merge
+            mm.lb.set_text(tfName(k) + "·" + mm.lb.get_text())
+        else
+            color c = dirCol(d)
+            keepLn(line.new(nz(f.bFr, f.bTm), f.bLv, f.bTm, f.bLv, xloc = xloc.bar_time, color = color.new(c, mss ? 30 : 60), style = line.style_dotted))
+            mm.lb := keepL(label.new(f.bTm, f.bLv, tfName(k) + (mss ? " MSS" : " BOS") + (d == 1 ? "↑" : "↓"), xloc = xloc.bar_time, style = d == 1 ? label.style_label_down : label.style_label_up, color = color(na), textcolor = color.new(c, mss ? 0 : 40), size = size.tiny, tooltip = tfName(k) + (mss ? " market structure shift (against the previous state)" : " break of structure (with the state)") + ": close beyond the swing " + px(f.bLv) + " of " + fmtT(f.bFr) + " · displacement " + fmtN(f.bDs) + "×ATR · confirmed at the close of that " + tfName(k) + " bar"))
+            mm.lv := f.bLv
+            mm.t  := f.bTm
+            mm.d  := dd
+    true
+
+cisdTf(int k) =>
+    core.MapF f = fs.get(k)
+    bool up = f.cDir == 1
+    keepLn(line.new(f.cTm - 3 * f.ms, f.cLv, f.cTm + f.ms, f.cLv, xloc = xloc.bar_time, color = color.new(dirCol(f.cDir), 30), style = line.style_dashed))
+    keepL(label.new(f.cTm, f.cLv, tfName(k) + " CISD" + (up ? "↑" : "↓"), xloc = xloc.bar_time, style = up ? label.style_label_up : label.style_label_down, color = color(na), textcolor = dirCol(f.cDir), size = size.tiny, tooltip = tfName(k) + " change in state of delivery: close " + (up ? "above" : "below") + " the open " + px(f.cLv) + " of the " + (up ? "bearish" : "bullish") + " run that made the " + str.tostring(cisdLook) + "-bar " + (up ? "low" : "high") + "."))
+    true
+
+// Graded 1M sweep → 5M MSS / BOS whose leg starts at the swept extreme.
+swEvent() =>
+    core.MapF f  = fs.get(4)
+    int       d  = f.bCd > 0 ? 1 : -1
+    int       ix = d == 1 ? 0 : 1
+    core.SweepEvent e = lastSw.get(ix)
+    bool ok = not na(e) and e.resolvedBar != swUse.get(ix) and bar_index - e.resolvedBar <= brkWin and f.bTm + f.ms > e.extremeTime and math.abs(f.bEx - e.extreme) <= connAtr * f.atr
+    if ok
+        swUse.set(ix, e.resolvedBar)
+        color  c  = dirCol(d)
+        string bk = (math.abs(f.bCd) == 2 ? "MSS" : "BOS") + (d == 1 ? "↑" : "↓")
+        keepLn(line.new(e.extremeTime, e.extreme, f.bTm, f.bLv, xloc = xloc.bar_time, color = color.new(c, 45), style = line.style_dashed))
+        keepL(label.new(f.bTm, f.bLv, e.pools + " sweep → 5M " + bk, xloc = xloc.bar_time, style = d == 1 ? label.style_label_down : label.style_label_up, color = color(na), textcolor = c, size = size.tiny, tooltip = (d == 1 ? "Sell-side" : "Buy-side") + " liquidity " + e.pools + " swept at " + px(e.extreme) + " (" + fmtT(e.extremeTime) + "), then 5M " + bk + " through " + px(f.bLv) + " with displacement " + fmtN(f.bDs) + "×ATR; the 5M leg started " + fmtN(math.abs(f.bEx - e.extreme)) + " pt from the sweep extreme. A structural connection on the map, not an entry."))
+    ok
+
+// 1M CISD inside a valid 5M-or-higher zone of the same side (the highest timeframe wins). Once per zone per 30 bars.
+reactAt() =>
+    int best = -1
+    for [i, z] in zones
+        bool ok = z.tf <= 4 and na(z.invT) and z.dir == f1.cDir and lo3 <= z.top and hi3 >= z.bot and bar_index - nz(z.evB, -1000) > 30
+        best := ok and grd(zScore(z)) >= 1 and (best < 0 or z.tf < zones.get(best).tf) ? i : best
+    if best >= 0
+        Zone z  = zones.get(best)
+        bool up = z.dir == 1
+        z.evB := bar_index
+        keepL(label.new(bar_index, up ? low : high, "1M CISD" + (up ? "↑" : "↓") + " in " + tfName(z.tf) + " " + kindName(z), style = up ? label.style_label_up : label.style_label_down, color = color(na), textcolor = dirCol(z.dir), size = size.tiny, tooltip = "Reaction (information only, not an entry): 1M close " + px(close) + (up ? " above " : " below ") + "the run open " + px(f1.cLv) + " inside " + zDesc(z)))
+    true
+
+// ═══════════════════════════════ CONFIRMED-BAR ENGINE ═════════════════════
 if barstate.isconfirmed
     // Ready after the first CME day roll seen on the chart: every pool is then built from complete data.
     liqReady := liqReady or (dayRoll and bar_index > 0)
@@ -318,6 +532,11 @@ if barstate.isconfirmed
     bool endNY   = core.sessionUpdate(sNY, inNY, high, low, time, liqReady)
     bool endOR   = core.sessionUpdate(sOR, inOR, high, low, time, liqReady)
     bool endON   = core.sessionUpdate(sON, inON, high, low, time, liqReady)
+
+    // Named levels: traded through on this bar = taken (kept, drawn faded).
+    for v in lvls
+        if na(v.takeT) and v.side != 0 and (v.side == 1 ? high > v.price : low < v.price)
+            v.takeT := time
 
     if liqReady
         if execTf
@@ -334,291 +553,242 @@ if barstate.isconfirmed
                 for i = pending.size() - 1 to 0
                     core.SweepEvent e = pending.get(i)
                     if core.updateSweep(e, open, high, low, close, bar_index, time, rvolNow, reclaimBars, failBars, wickMin, minRvol)
-                        if e.cls <= 3
-                            revNow.push(e)
                         pending.remove(i)
-                        handleResolved(e)
+                        int g = handleResolved(e)
+                        if g >= 1 and e.cls <= 3
+                            lastSw.set(e.dir == 1 ? 0 : 1, e)
         else
-            // View mode: a level that trades through is taken and removed (sweep classes are 1m rules).
+            // Above 1m: a level that trades through is taken and removed (sweep classes are 1m rules).
             core.takePenetrated(highPools, high, low, minPen, bar_index)
             core.takePenetrated(lowPools, high, low, minPen, bar_index)
 
-        // New pools (active from the next bar)
+        // New pools and named levels (active from the next bar)
         if endAsia
             addLevel(sAsia, 5)
+            addLvl("Asia H", sAsia.hi, 1, sAsia.hiTime, 3, lvAsia)
+            addLvl("Asia L", sAsia.lo, -1, sAsia.loTime, 3, lvAsia)
         if endLon
             addLevel(sLon, 6)
+            addLvl("London H", sLon.hi, 1, sLon.hiTime, 4, lvLon)
+            addLvl("London L", sLon.lo, -1, sLon.loTime, 4, lvLon)
         if endNY
             addLevel(sNY, 7)
         if endOR
             addLevel(sOR, 4)
+            addLvl("ORH", sOR.hi, 1, orT0, 5, lvOR)
+            addLvl("ORL", sOR.lo, -1, orT0, 5, lvOR)
+            addLvl("OR mid", (sOR.hi + sOR.lo) / 2, 0, orT0, 5, lvOR and lvMid)
         if endON
             addLevel(sON, 10)
+            addLvl("ONH", sON.hi, 1, sON.hiTime, 2, lvON)
+            addLvl("ONL", sON.lo, -1, sON.loTime, 2, lvON)
         if newD
             core.addLevelPool(highPools, pdh, 1, 8, pdo, bar_index, close)
             core.addLevelPool(lowPools, pdl, -1, 8, pdo, bar_index, close)
+            addLvl("PDH", pdh, 1, pdo, 0, lvPD)
+            addLvl("PDL", pdl, -1, pdo, 0, lvPD)
+            addLvl("PDC", pdc, 0, pdo, 0, lvPDC)
         if newW
             core.addLevelPool(highPools, pwh, 1, 9, pwo, bar_index, close)
             core.addLevelPool(lowPools, pwl, -1, 9, pwo, bar_index, close)
+            addLvl("PWH", pwh, 1, pwo, 1, lvPW)
+            addLvl("PWL", pwl, -1, pwo, 1, lvPW)
+        // Swing liquidity: 4H / 1H / 15M (one per timeframe and side), 5M and 1M (equal highs / lows merge).
+        if useHtfSw
+            for k = 0 to 3
+                if k != 2
+                    core.MapF f = fs.get(k)
+                    int kind = k == 0 ? 13 : k == 1 ? 12 : 11
+                    if nSh.get(k)
+                        core.addLevelPool(highPools, f.sh, 1, kind, f.shT, bar_index, close)
+                    if nSl.get(k)
+                        core.addLevelPool(lowPools, f.sl, -1, kind, f.slT, bar_index, close)
+        if nSh.get(4)
+            core.addSwingPool(highPools, f5.sh, 1, 2, f5.shT, bar_index, close, eqTol, maxSwingPools)
+        if nSl.get(4)
+            core.addSwingPool(lowPools, f5.sl, -1, 2, f5.slT, bar_index, close, eqTol, maxSwingPools)
         if execTf
-            core.addSwingPool(highPools, ph1, 1, 1, pt1, bar_index, close, eqTol, maxSwingPools)
-            core.addSwingPool(lowPools, pl1, -1, 1, pt1, bar_index, close, eqTol, maxSwingPools)
-            core.addSwingPool(highPools, new5 ? ph5 : na, 1, 2, pt5, bar_index, close, eqTol, maxSwingPools)
-            core.addSwingPool(lowPools, new5 ? pl5 : na, -1, 2, pt5, bar_index, close, eqTol, maxSwingPools)
-            if localMax > 0
-                core.addLocalPool(highPools, ph2, 1, pt2, bar_index, close, eqTol, localMax)
-                core.addLocalPool(lowPools, pl2, -1, pt2, bar_index, close, eqTol, localMax)
-                core.pruneLocal(highPools, bar_index, localAge)
-                core.pruneLocal(lowPools, bar_index, localAge)
+            if nSh.get(5)
+                core.addSwingPool(highPools, f1.sh, 1, 1, f1.shT, bar_index, close, eqTol, maxSwingPools)
+            if nSl.get(5)
+                core.addSwingPool(lowPools, f1.sl, -1, 1, f1.slT, bar_index, close, eqTol, maxSwingPools)
             core.prunePools(highPools, bar_index, maxAge1, maxAge5)
             core.prunePools(lowPools, bar_index, maxAge1, maxAge5)
 
-// ═══════════════════════════════ CONTEXT: VWAP · ES · LOCATION · SESSION ══
-bool  inRth    = not na(time(timeframe.period, "0930-1600", NY))
-bool  rthStart = inRth and not inRth[1]
-float vwapV    = ta.vwap(hlc3, vwapMode == "RTH (09:30)" ? rthStart : dayRoll)
+    // Zones: lifecycle first, then the new ones of each enabled timeframe.
+    stepZones()
+    for k = 0 to 5
+        if useTf.get(k)
+            captureTf(k)
 
-// ES is usable only when it exists and is the bar just closed (one missing ES bar tolerated). Otherwise: no confirmation, no points.
-bool esOk    = useEs and esT >= time[1] - chartSec * 1000
-int  esScore = esOk ? esVs + esSt + esHh + (esLAge <= esBars ? esLDir : 0) + (esDAge <= esBars ? esDDir : 0) : 0
-int  esDir   = esScore >= esNeed ? 1 : esScore <= -esNeed ? -1 : 0
-int  mVs     = int(math.sign(close[1] - vwapV[1]))
-bool mNh     = high[1] > ta.highest(high, esHiLen)[2]
-bool mNl     = low[1] < ta.lowest(low, esHiLen)[2]
-int  mHiAge  = nz(ta.barssince(mNh), 99999)
-int  mLoAge  = nz(ta.barssince(mNl), 99999)
-// Divergence: +1 = MNQ relatively strong, -1 = relatively weak. A warning, not a signal.
-int  imEv    = not esOk ? 0 : esNh and mHiAge > 2 ? -1 : esNl and mLoAge > 2 ? 1 : 0
-int  imEvAge = ta.barssince(imEv != 0)
-int  imEvDir = ta.valuewhen(imEv != 0, imEv, 0)
-int  imDiv   = esOk and esDir != 0 and mVs == -esDir ? -esDir : imEvAge <= esBars and (imEvDir == -1 ? mHiAge : mLoAge) >= imEvAge ? imEvDir : 0
-// For direction d: 1 CONFIRMS · 0 NO CONFIRMATION · -1 CAUTION (divergence against d) · -2 AGAINST (ES strongly against d).
-imFinal(int d) => not esOk ? 0 : esScore * d <= -esNeed ? -2 : imDiv == -d ? -1 : esScore * d >= esNeed and esVs == d and esSt * d >= 0 and not (esLAge <= esBars and esLDir == -d) ? 1 : 0
-imFinalTxt(int d) => str.split("AGAINST|CAUTION (divergence)|NO CONFIRMATION|CONFIRMS", "|").get(imFinal(d) + 2)
-esPtsOf(int d) => array.from(-esMinus, -int(esMinus / 2), 0, esPlus).get(imFinal(d) + 2)
+    // Structure markers, links, CISD
+    bool ev5 = execTf and showEv and nBk.get(4) ? swEvent() : false
+    for k = 0 to 5
+        if mkOn.get(k) and nBk.get(k) and not (k == 4 and ev5)
+            markTf(k)
+    if cisd15 and nCd.get(3)
+        cisdTf(3)
+    if cisd5 and nCd.get(4)
+        cisdTf(4)
+    if execTf and showRx and nCd.get(5)
+        reactAt()
 
-// Entry location in the 15M dealing range: +1 discount for longs (premium for shorts), -1 the wrong side, 0 the middle 20%.
-locOf(int d) =>
-    float hi = h15.swingHigh
-    float lo = h15.swingLow
-    float m  = (hi + lo) / 2
-    na(hi) or na(lo) or hi <= lo ? 0 : (close - m) * d < -0.1 * (hi - lo) ? 1 : (close - m) * d > 0.1 * (hi - lo) ? -1 : 0
-float sessQ     = not na(time(timeframe.period, kzA, NY)) or not na(time(timeframe.period, kzB, NY)) ? 1.0 : inRth ? 0.5 : 0.0
-bool  inSigSess = not sessFilter or not na(time(timeframe.period, sigSess, NY))
+// ═══════════════════════════════ MAP DRAWING (last bar only) ══════════════
+var array<box>   dBox = array.new<box>()
+var array<line>  dLn  = array.new<line>()
+var array<label> dLb  = array.new<label>()
 
-// 1M CISD levels: open of the first candle of the latest bearish run (long CISD) and of the latest bullish run (short CISD).
-bool dnC = close < open
-bool upC = close > open
-var float bearO = na
-var float bullO = na
-if barstate.isconfirmed
-    bearO := dnC and not dnC[1] ? open : bearO
-    bullO := upC and not upC[1] ? open : bullO
-
-// ═══════════════════════════════ SIGNALS ══════════════════════════════════
-array<core.Sig> signalsNow = array.new<core.Sig>()   // entry candidates of this bar (the strategy build reads it)
-type Board
-    core.Sig last
-    string   skip = ""
-    int      skipT
-var Board bd = Board.new()
-var int lastStopBar = na
-var int lastStopDir = 0
-var int lossRow     = 0
-string barDay = str.format_time(time, "yyyy-MM-dd", NY)
-if barDay != barDay[1]
-    lossRow := 0
-lossBlock(int d) => maxLossRow > 0 and lossRow >= maxLossRow ? str.tostring(lossRow) + " stops in a row today: no more entries until the next New York day" : stopCool > 0 and not na(lastStopBar) and d == lastStopDir and bar_index - lastStopBar < stopCool ? "stopped out " + str.tostring(bar_index - lastStopBar) + " bars ago in this direction (pause " + str.tostring(stopCool) + " bars)" : ""
-// Why a setup did not become an entry: dashboard tooltip, and (optional) a small ✗ on the chart with the reason as tooltip.
-noteSkip(string txt, int d) =>
-    bd.skip  := txt
-    bd.skipT := time
-    if showSkips and execTf
-        label.new(bar_index, d == 1 ? low : high, "✗", style = d == 1 ? label.style_label_up : label.style_label_down, color = color.new(neuCol, 60), textcolor = color.white, size = size.tiny, tooltip = txt)
-    true
-var array<line> sigLines = array.new<line>()
-tradeOpen() => not na(bd.last) and (bd.last.status == 0 or (not fastFree and bd.last.status == 1))
-
-sigLabel(core.Sig s) => (s.dir == 1 ? "LONG " : "SHORT ") + str.tostring(s.score) + (s.tag == "CT" ? " CT" : "")
-planText(core.Sig s) => "Entry " + px(s.entry) + " (market at the next open)\nStop " + px(s.stop) + " · risk " + fmtN(s.riskPts) + " pt\nTP1 " + px(s.tp1) + " (" + fmtN(s.rr1) + "R · " + s.tp1Name + ")\nTP2 " + px(s.tp2) + " (" + fmtN(s.rr2) + "R · " + s.tp2Name + ")\nSize " + str.tostring(s.qty) + " MNQ at $" + str.tostring(riskUsd) + " risk"
-
-drawSig(core.Sig s) =>
-    if showSignals
-        bool  up = s.dir == 1
-        int   x2 = bar_index + 30
-        color tp = color.new(#4caf50, 10)
-        for ln in sigLines
-            ln.set_x2(math.min(ln.get_x2(), bar_index))
-        sigLines.clear()
-        sigLines.push(line.new(bar_index, s.entry, x2, s.entry, color = color.new(color.white, 20)))
-        sigLines.push(line.new(bar_index, s.stop, x2, s.stop, color = color.new(#ff5252, 10)))
-        sigLines.push(line.new(bar_index, s.tp1, x2, s.tp1, color = tp, style = line.style_dotted))
-        sigLines.push(line.new(bar_index, s.tp2, x2, s.tp2, color = tp, style = line.style_dashed))
-        label.new(bar_index, up ? low : high, sigLabel(s), style = up ? label.style_label_up : label.style_label_down, color = up ? bullCol : bearCol, textcolor = color.white, size = size.normal, tooltip = s.id + " · HIGH QUALITY " + str.tostring(s.score) + "/100 (not a probability)\n" + planText(s) + "\n\n" + s.reason + "\n\nScore: " + s.scoreTxt)
-    true
-
-alertSig(core.Sig s) =>
-    if alertSignals
-        alert("MNQ HIGH QUALITY " + sigLabel(s) + " | id=" + s.id + " | entry=" + px(s.entry) + " (market next bar) | stop=" + px(s.stop) + " | TP1=" + px(s.tp1) + " (" + fmtN(s.rr1) + "R) | TP2=" + px(s.tp2) + " (" + fmtN(s.rr2) + "R) | qty=" + str.tostring(s.qty) + " | score=" + str.tostring(s.score) + "/100 (not a probability)", alert.freq_once_per_bar_close)
-    true
-
-// ═══════════════════════════════ V4 CHAIN ENGINE ══════════════════════════
-var core.V4 longS  = na
-var core.V4 shortS = na
-
-// Score of a setup now. The 15M zone counts only if it formed before the sweep (a separate, earlier event).
-scoreNow(core.V4 s, float cisdB) =>
-    int  d   = s.dir
-    bool poi = core.zoneHit(z15, d, d == 1 ? high : math.max(high, nz(s.tExt, high)), d == 1 ? math.min(low, nz(s.tExt, low)) : low, s.sw.extremeTime - 3 * z15.ms) != ""
-    core.v4Score(s, c30, c15, poi, locOf(d), sessQ, cisdB, esPtsOf(d), useEs ? "ES " + imFinalTxt(d) : "", v4P)
-isCt(int d) => c30 * d == -1 and c15 * d == -1
-
-reasonOf(core.V4 s, core.Sig sg) =>
-    int d = s.dir
-    "✓ HTF 30M " + clsTxt(c30, ok30) + " · 15M " + clsTxt(c15, ok15) + (isCt(d) ? " → COUNTERTREND (+" + str.tostring(ctExtra) + " points needed)" : "") + "\n✓ " + (d == 1 ? "SSL" : "BSL") + " sweep " + s.sw.pools + " (" + (s.sg == 2 ? "strong" : "acceptable") + ", " + (s.sw.kind >= 4 ? "external" : "internal") + " liquidity)\n✓ 5M " + brkTxt(s.bCd) + " " + px(s.bLv) + " · displacement " + fmtN(s.bDs) + "×ATR · leg from the sweep\n✓ 5M " + s.zName + " " + px(s.zB) + "–" + px(s.zT) + (s.obOv ? " + OB" : "") + " · return " + str.tostring(bar_index - s.tBar) + " bars ago\n✓ 1M CISD: close " + px(close) + (d == 1 ? " > " : " < ") + px(d == 1 ? bearO : bullO) + "\n✓ stop " + sg.stopNote + "\n✓ room: TP1 " + fmtN(sg.rr1) + "R (" + sg.tp1Name + "), TP2 " + fmtN(sg.rr2) + "R (" + sg.tp2Name + ")"
-
-// The only place an entry is made (one call site keeps the script under TradingView's token limit).
-trySig(core.V4 s) =>
-    int   d    = s.dir
-    [sc, stx]  = scoreNow(s, sA > 0 ? (close - open) * d / sA : na)
-    int   need = hqMin + (isCt(d) ? ctExtra : 0)
-    float anc  = d == 1 ? math.min(s.tExt, s.zB) : math.max(s.tExt, s.zT)
-    [sg, w] = core.v2Entry(5, d, (d == 1 ? "LONG-" : "SHORT-") + s.id, close, anc, s.tExt, "5M " + s.zName + " / return extreme", atrPrev, sA, d == 1 ? highPools : lowPools, v2P, bar_index, time)
-    string why = not inSigSess ? "outside entry hours" : oneAtATime and tradeOpen() ? "a trade is still open (" + bd.last.id + ")" : lossBlock(d) != "" ? lossBlock(d) : esBlock and imFinal(d) == -2 ? "ES strongly against (score " + str.tostring(esScore) + ")" : sc < need ? "score " + str.tostring(sc) + " < " + str.tostring(need) + (isCt(d) ? " (countertrend)" : "") + ": DEVELOPING, not high quality" : w
-    if why == "" and not na(sg)
-        sg.score    := sc
-        sg.grade    := sc >= 85 ? 3 : 2
-        sg.scoreTxt := stx
-        sg.trendTag := isCt(d) ? -1 : c30 * d == 1 ? 1 : 0
-        sg.tag      := isCt(d) ? "CT" : ""
-        sg.reason   := reasonOf(s, sg)
-        s.state     := 5
-        s.why       := "ENTRY " + sg.id
-        bd.last     := sg
-        signalsNow.push(sg)
-        drawSig(sg)
-        alertSig(sg)
+// A level label; one closer than lblTol to an existing label joins it (no overlapping text).
+putLbl(array<float> ys, array<label> ls, array<string> tps, float y, string tx, color c, string tip) =>
+    int j = -1
+    for [k, v] in ys
+        j := j < 0 and math.abs(v - y) <= lblTol ? k : j
+    if j >= 0
+        label lb = ls.get(j)
+        lb.set_text(lb.get_text() + " · " + tx)
+        tps.set(j, tps.get(j) + "\n" + tip)
+        lb.set_tooltip(tps.get(j))
     else
-        s.why := "CISD seen, no entry: " + why
-        noteSkip((d == 1 ? "LONG " : "SHORT ") + s.id + " · " + s.why, d)
+        label lb = label.new(time + 6 * bw, y, tx, xloc = xloc.bar_time, style = label.style_label_left, color = color(na), textcolor = c, size = size.tiny, tooltip = tip)
+        ys.push(y)
+        ls.push(lb)
+        tps.push(tip)
+        dLb.push(lb)
     true
 
-// Follow the last entry (stop, TP1, TP2, time-out) on confirmed bars.
-if execTf and barstate.isconfirmed and not na(bd.last)
-    bool wasOpen = tradeOpen()
-    core.sigTrack(bd.last, high, low, bar_index, maxTradeBars)
-    if wasOpen and not tradeOpen()
-        for ln in sigLines
-            ln.set_x2(bar_index)
-        sigLines.clear()
-        int  st  = bd.last.status
-        bool win = st == 1 or st == 2
-        lastStopBar := st == -1 ? bar_index : lastStopBar
-        lastStopDir := st == -1 ? bd.last.dir : lastStopDir
-        lossRow     := st == -1 ? lossRow + 1 : win ? 0 : lossRow
-        if showSignals
-            label.new(bar_index, bd.last.dir == 1 ? high : low, (win ? "✓ " : st == 3 ? "⌛ " : "✗ ") + core.sigStatusText(st), style = bd.last.dir == 1 ? label.style_label_down : label.style_label_up, color = color.new(win ? #4caf50 : st == 3 ? neuCol : #ff5252, 30), textcolor = color.white, size = size.tiny, tooltip = bd.last.id)
+drawZone(Zone z) =>
+    bool   inv = not na(z.invT)
+    bool   mit = not na(z.mitT)
+    color  c   = inv ? neuCol : zCol(z)
+    string tx  = (inv ? "✗ " : "") + tfName(z.tf) + " " + kindName(z) + arrowOf(z) + (inv ? "" : " · " + str.split("L,M,H", ",").get(grd(zScore(z)))) + (z.asia ? " · Asia" : "")
+    dBox.push(box.new(z.t0, z.top, time + 3 * bw, z.bot, xloc = xloc.bar_time, border_color = color.new(c, inv ? 60 : mit ? 50 : 25), border_style = inv ? line.style_dotted : mit ? line.style_dashed : line.style_solid, bgcolor = color.new(c, inv ? 95 : mit ? 94 : 88), text = tx, text_size = size.tiny, text_color = color.new(c, inv ? 30 : 5), text_halign = text.align_right, text_valign = z.tf <= 2 ? text.align_top : text.align_bottom))
+    true
 
-if execTf and barstate.isconfirmed and liqReady
-    // 1) A graded sweep starts a setup in its direction (a newer sweep replaces one that has no armed zone yet).
-    for e in revNow
-        [g, gt] = core.sweepGrade(e, v2P)
-        core.V4 old = e.dir == 1 ? longS : shortS
-        string  nm  = (e.dir == 1 ? "SSL" : "BSL") + " sweep " + e.pools
-        if g < 1
-            noteSkip(nm + " not used: " + gt, e.dir)
-        else if not na(old) and old.state >= 3 and old.state <= 4
-            noteSkip(nm + " not used: setup " + old.id + " already has an armed 5M zone", e.dir)
-        else
-            core.V4 s = core.V4.new(id = str.substring(e.id, 5), dir = e.dir, sw = e, sg = g, sgTxt = gt, bar0 = bar_index, why = nm + " · wait for the 5M MSS")
-            longS  := e.dir == 1 ? s : longS
-            shortS := e.dir == -1 ? s : shortS
-    // 2) Advance each side. On the arming bar a 5M break that closed after the sweep extreme also counts.
-    for d in array.from(1, -1)
-        core.V4 s = d == 1 ? longS : shortS
-        if not na(s) and s.state >= 1 and s.state <= 4
-            bool nb = newBrk5 or (s.bar0 == bar_index and s.rearms == 0 and not na(bTm5) and bTm5 + z5.ms > s.sw.extremeTime)
-            int  ev = core.v4Step(s, z5, nb, open, high, low, close, bar_index, sA, d == 1 ? bearO : bullO, v4P)
-            if ev == 1
-                trySig(s)
-            if s.state == -1
-                noteSkip((d == 1 ? "LONG " : "SHORT ") + s.id + " ended: " + s.why, d)
-            else if alertDev and s.state >= 3 and s.state <= 4 and na(s.devBar)
-                [dps, dtx] = scoreNow(s, na)
-                if dps >= devMin
-                    s.devBar := bar_index
-                    alert("MNQ DEVELOPING " + (d == 1 ? "LONG" : "SHORT") + " | id=" + s.id + " | 5M " + s.zName + " " + px(s.zB) + "–" + px(s.zT) + " | score so far " + str.tostring(dps) + "/100 | missing: " + core.v4Missing(s, z5) + " | not an entry", alert.freq_once_per_bar_close)
+devBox(core.SessionRange s, bool inNow, int t0, string nm, color c) =>
+    if inNow and not na(t0)
+        float hi = s.inSess ? math.max(s.hi, high) : high
+        float lo = s.inSess ? math.min(s.lo, low) : low
+        dBox.push(box.new(t0, hi, time + bw, lo, xloc = xloc.bar_time, border_color = color.new(c, 30), border_style = line.style_dashed, bgcolor = color.new(c, 94), text = nm + " developing · " + px(lo) + "–" + px(hi), text_size = size.tiny, text_color = color.new(c, 10), text_halign = text.align_left, text_valign = text.align_top))
+    true
 
-// ═══════════════════════════════ PLOTS ═══════════════════════════════════
-plot(showRange ? h15.swingHigh : na, "15M range high", color = color.new(neuCol, 40), style = plot.style_stepline)
-plot(showRange ? h15.swingLow : na, "15M range low", color = color.new(neuCol, 40), style = plot.style_stepline)
-plot(showVwap ? vwapV : na, "VWAP", color = color.new(#ffb300, 15))
-
-// @@ind-only begin (display only: left out of the strategy build)
-// ═══════════════════════════════ OPENING RANGE ════════════════════════════
-// The OR forms live during its window (dashed box) and is fixed from its end (lines until 16:00 New York).
-var int          orT0 = na
-var array<line>  orLn = array.new<line>()
-var array<label> orLb = array.new<label>()
-orT0 := inOR and not inOR[1] ? time : orT0
-if showOR and barstate.isconfirmed and inOR[1] and not inOR and not na(orT0)
-    int   tEnd = timestamp(NY, year(orT0, NY), month(orT0, NY), dayofmonth(orT0, NY), 16, 0)
-    array<float> lv = array.from(sOR.hi, sOR.lo, (sOR.hi + sOR.lo) / 2)
-    for k = 0 to (showORMid ? 2 : 1)
-        orLn.push(line.new(orT0, lv.get(k), tEnd, lv.get(k), xloc = xloc.bar_time, color = color.new(orCol, k == 2 ? 50 : 10), style = k == 2 ? line.style_dotted : line.style_solid))
-        orLb.push(label.new(tEnd, lv.get(k), str.split("ORH,ORL,OR mid", ",").get(k) + " " + px(lv.get(k)), xloc = xloc.bar_time, style = label.style_label_left, color = color(na), textcolor = color.new(orCol, k == 2 ? 40 : 0), size = size.tiny))
-    while orLn.size() > orDays * 3
-        orLn.shift().delete()
-    while orLb.size() > orDays * 3
-        orLb.shift().delete()
-var box orBox = na
 if barstate.islast
-    box.delete(orBox)
-    orBox := showOR and inOR and not na(orT0) ? box.new(orT0, sOR.hi, time + chartSec * 1000, sOR.lo, xloc = xloc.bar_time, border_color = color.new(orCol, 30), border_style = line.style_dashed, bgcolor = color.new(orCol, 92), text = "OR forming", text_size = size.tiny, text_color = color.new(orCol, 20)) : na
-
-// ═══════════════════════════════ ZONES · KEY LEVELS (last bar only) ═══════
-var array<box>   zBoxes     = array.new<box>()
-var array<line>  poolLines  = array.new<line>()
-var array<label> poolLabels = array.new<label>()
-if barstate.islast
-    for b in zBoxes
+    for b in dBox
         b.delete()
-    for ln in poolLines
+    for ln in dLn
         ln.delete()
-    for lb in poolLabels
+    for lb in dLb
         lb.delete()
-    zBoxes.clear()
-    poolLines.clear()
-    poolLabels.clear()
-    // HTF zones: 15M (label top) and 5M (label bottom). The armed zone of a live setup is drawn brighter.
-    array<float> zt = array.from(z15.uFT, z15.uIT, z15.uOT, z15.dFT, z15.dIT, z15.dOT, z5.uFT, z5.uIT, z5.uOT, z5.dFT, z5.dIT, z5.dOT)
-    array<float> zb = array.from(z15.uFB, z15.uIB, z15.uOB, z15.dFB, z15.dIB, z15.dOB, z5.uFB, z5.uIB, z5.uOB, z5.dFB, z5.dIB, z5.dOB)
-    array<int>   zm = array.from(z15.uFTm, z15.uITm, z15.uOTm, z15.dFTm, z15.dITm, z15.dOTm, z5.uFTm, z5.uITm, z5.uOTm, z5.dFTm, z5.dITm, z5.dOTm)
-    for i = 0 to 11
-        if (i < 6 ? show15 : show5) and not na(zt.get(i))
-            bool  bull = i % 6 < 3
-            bool  act  = (not na(longS) and longS.state >= 3 and longS.state <= 4 and longS.zT == zt.get(i)) or (not na(shortS) and shortS.state >= 3 and shortS.state <= 4 and shortS.zT == zt.get(i))
-            color c    = bull ? bullCol : bearCol
-            zBoxes.push(box.new(zm.get(i), zt.get(i), time + 20 * chartSec * 1000, zb.get(i), xloc = xloc.bar_time, border_color = color.new(c, act ? 20 : 75), bgcolor = color.new(c, act ? 80 : i < 6 ? 90 : 93), text = (i < 6 ? "15M " : "5M ") + str.split("FVG,IFVG,OB", ",").get(i % 3) + (act ? " · ARMED" : ""), text_size = size.tiny, text_color = color.new(c, 30), text_halign = text.align_right, text_valign = i < 6 ? text.align_top : text.align_bottom))
-    // Key levels: nearest pools per side. Levels closer than 0.25 × ATR share one label (no overlap).
+    dBox.clear()
+    dLn.clear()
+    dLb.clear()
+
+    // 1) Zones: the nearest maxDraw that pass the quality filter.
+    array<Zone>  cand = array.new<Zone>()
+    array<float> dist = array.new<float>()
+    for z in zones
+        bool inv = not na(z.invT)
+        if inv ? showInv : (showMit or na(z.mitT)) and (showLow or grd(zScore(z)) >= 1)
+            cand.push(z)
+            dist.push(close > z.top ? close - z.top : close < z.bot ? z.bot - close : 0.0)
+    array<Zone> disp = array.new<Zone>()
+    if cand.size() > 0
+        array<int> ix = dist.sort_indices(order.ascending)
+        for j = 0 to math.min(maxDraw, cand.size()) - 1
+            Zone z = cand.get(ix.get(j))
+            drawZone(z)
+            if na(z.invT)
+                disp.push(z)
+
+    // 2) Confluence: drawn zones of different timeframes on the same side that overlap (their common
+    //    price range), and / or significant levels inside or near a zone. Highest timeframe first.
+    if showConf and disp.size() > 0
+        array<bool>   used = array.new<bool>(disp.size(), false)
+        array<float>  gT   = array.new<float>()
+        array<float>  gB   = array.new<float>()
+        array<int>    gL   = array.new<int>()
+        array<string> gX   = array.new<string>()
+        array<float>  gD   = array.new<float>()
+        for k = 0 to 5
+            for [i, a] in disp
+                if a.tf == k and not used.get(i)
+                    float  t   = a.top
+                    float  b   = a.bot
+                    int    tl  = a.t0
+                    string tx  = tfName(a.tf) + " " + kindName(a)
+                    int    n   = 0
+                    for [j, q] in disp
+                        if not used.get(j) and q.tf > a.tf and q.dir == a.dir and q.bot <= t and q.top >= b
+                            t  := math.min(t, q.top)
+                            b  := math.max(b, q.bot)
+                            tl := math.max(tl, q.t0)
+                            tx += " + " + tfName(q.tf) + " " + kindName(q)
+                            n  += 1
+                            used.set(j, true)
+                    float tol = confAtr * nz(a.atr)
+                    for v in lvls
+                        if na(v.tEnd) and na(v.takeT) and v.price >= b - tol and v.price <= t + tol
+                            tx += " + " + v.nm
+                            n  += 1
+                    for sd = 0 to 1
+                        array<core.Pool> ps = sd == 0 ? highPools : lowPools
+                        for p in ps
+                            if (p.kind == 3 or p.kind >= 11) and p.level >= b - tol and p.level <= t + tol
+                                tx += " + " + core.poolName(p.kind, p.side, p.count)
+                                n  += 1
+                    if n > 0
+                        used.set(i, true)
+                        gT.push(t)
+                        gB.push(b)
+                        gL.push(tl)
+                        gX.push(tx + (a.dir == 1 ? " ↑" : " ↓") + " · " + px(b) + "–" + px(t))
+                        gD.push(close > t ? close - t : close < b ? b - close : 0.0)
+        if gT.size() > 0
+            array<int> ox = gD.sort_indices(order.ascending)
+            for j = 0 to math.min(maxConf, gT.size()) - 1
+                int i = ox.get(j)
+                dBox.push(box.new(gL.get(i), gT.get(i), time + 3 * bw, gB.get(i), xloc = xloc.bar_time, border_color = color.new(cConf, 10), border_width = 2, bgcolor = color.new(cConf, 90), text = "◆ " + gX.get(i), text_size = size.tiny, text_color = cConf, text_halign = text.align_left, text_valign = text.align_center))
+
+    // 3) Named levels (current ones extend right with a label; earlier sessions faded, no label).
+    array<float>  ys  = array.new<float>()
+    array<label>  ls  = array.new<label>()
+    array<string> tps = array.new<string>()
+    for v in lvls
+        bool  cur = na(v.tEnd)
+        bool  tk  = not na(v.takeT)
+        color c   = catCol(v.cat)
+        dLn.push(line.new(v.t0, v.price, cur ? time : v.tEnd, v.price, xloc = xloc.bar_time, extend = cur ? extend.right : extend.none, color = color.new(c, tk or not cur ? 65 : 20), style = v.side == 0 or tk ? line.style_dotted : line.style_solid))
+        if cur
+            putLbl(ys, ls, tps, v.price, v.nm + " " + px(v.price) + (tk ? " ·taken" : ""), color.new(c, tk ? 50 : 0), v.nm + " " + px(v.price) + " · from " + fmtT(v.t0) + (v.side == 0 ? "" : tk ? " · taken " + fmtT(v.takeT) : " · not taken yet"))
+
+    // 4) Other liquidity: equal highs / lows and 15M / 1H / 4H swings (session levels are drawn above).
     if showPools and liqReady
-        array<float> drawn = array.new<float>()
-        for side in array.from(1, -1)
-            for p in core.nearest(side == 1 ? highPools : lowPools, close, nPoolsDraw, showSwingPl)
-                string nm = core.poolName(p.kind, p.side, p.count)
-                int    j  = -1
-                for [k, v] in drawn
-                    j := math.abs(v - p.level) <= 0.25 * atrPrev ? k : j
-                if j >= 0
-                    poolLabels.get(j).set_text(poolLabels.get(j).get_text() + " · " + nm)
-                else
-                    color col = p.kind == 4 ? orCol : side == 1 ? bearCol : bullCol
-                    drawn.push(p.level)
-                    poolLines.push(line.new(p.originTime, p.level, time, p.level, xloc = xloc.bar_time, extend = extend.right, color = color.new(col, p.kind >= 8 ? 25 : p.kind >= 4 ? 45 : 65), style = p.kind >= 8 ? line.style_solid : p.kind >= 4 ? line.style_dashed : line.style_dotted, width = p.kind == 9 ? 2 : 1))
-                    poolLabels.push(label.new(time + 5 * chartSec * 1000, p.level, nm + " " + px(p.level), xloc = xloc.bar_time, style = label.style_label_left, color = color(na), textcolor = color.new(col, 15), size = size.tiny, tooltip = (p.kind >= 4 ? "External" : "Internal") + " liquidity · formed " + fmtT(p.originTime)))
+        for sd = 0 to 1
+            int n = 0
+            for p in core.nearest(sd == 0 ? highPools : lowPools, close, 40, showSwingPl)
+                if n < nPoolsDraw and (p.kind <= 3 or p.kind >= 11)
+                    n += 1
+                    color  c  = sd == 0 ? bearCol : bullCol
+                    string nm = core.poolName(p.kind, p.side, p.count)
+                    dLn.push(line.new(p.originTime, p.level, time, p.level, xloc = xloc.bar_time, extend = extend.right, color = color.new(c, p.kind >= 11 ? 35 : 55), style = p.kind >= 11 ? line.style_dashed : line.style_dotted))
+                    putLbl(ys, ls, tps, p.level, nm + " " + px(p.level), color.new(c, 10), (sd == 0 ? "Buy-side" : "Sell-side") + " liquidity · " + nm + " " + px(p.level) + " · formed " + fmtT(p.originTime))
+
+    // 5) 30M dealing range: last confirmed 30M swing high / low and its equilibrium.
+    if show30R and not na(f30.sh) and not na(f30.sl) and f30.sh > f30.sl
+        float eq = (f30.sh + f30.sl) / 2
+        int   tl = math.min(f30.shT, f30.slT)
+        array<float> yv = array.from(f30.sh, f30.sl, eq)
+        for i = 0 to 2
+            dLn.push(line.new(tl, yv.get(i), time + 3 * bw, yv.get(i), xloc = xloc.bar_time, color = color.new(neuCol, i == 2 ? 55 : 45), style = i == 2 ? line.style_dashed : line.style_dotted))
+            putLbl(ys, ls, tps, yv.get(i), str.split("30M DR H,30M DR L,30M EQ", ",").get(i), color.new(neuCol, 20), "30M dealing range " + px(f30.sl) + "–" + px(f30.sh) + " · price " + (close > eq ? "in premium" : "in discount") + " of it")
+
+    // 6) Developing ranges
+    if showDev
+        devBox(sAsia, inAsia, tAsia0, "Asia", cAsia)
+        devBox(sLon, inLon, tLon0, "London", cLon)
+        devBox(sOR, inOR, orT0, "OR", cOr)
 
 // ═══════════════════════════════ DASHBOARD (bottom left) ══════════════════
-var table T = showTable ? table.new(position.bottom_left, 2, 9, bgcolor = color.new(#0e1117, 12), border_color = color.new(#1e222d, 0), border_width = 1, frame_color = color.new(#2a2e39, 0), frame_width = 1) : na
+var table T = dbMode != "Off" ? table.new(position.bottom_left, 2, 8, bgcolor = color.new(#0e1117, 12), border_color = color.new(#1e222d, 0), border_width = 1, frame_color = color.new(#2a2e39, 0), frame_width = 1) : na
 string tSize = dbSize == "Tiny" ? size.tiny : dbSize == "Normal" ? size.normal : size.small
 array<string> rowN = array.new<string>()
 array<string> rowT = array.new<string>()
@@ -632,41 +802,53 @@ addRow(bool on, string n, string t, color c, string tip = "") =>
         rowP.push(tip)
     true
 
-// The side shown: the open trade, else the setup that is furthest along (ties: long).
-pickSide() =>
-    int sl = na(longS) or longS.state < 1 or longS.state > 4 ? 0 : longS.state
-    int ss = na(shortS) or shortS.state < 1 or shortS.state > 4 ? 0 : shortS.state
-    tradeOpen() ? bd.last.dir : sl == 0 and ss == 0 ? 0 : sl >= ss ? 1 : -1
-
-nearTxt(array<core.Pool> pools) =>
-    array<core.Pool> nq = core.nearest(pools, close, 1, false)
-    nq.size() > 0 ? core.poolName(nq.get(0).kind, nq.get(0).side, nq.get(0).count) + " " + px(nq.get(0).level) : "none"
+brkTx(core.MapF f, bool longT) => na(f.bTm) ? "no break yet" : (math.abs(f.bCd) == 2 ? "MSS" : "BOS") + (f.bCd > 0 ? "↑ " : "↓ ") + px(f.bLv) + " " + (longT ? fmtT(f.bTm) : fmtM(f.bTm))
+locTx(core.MapF f) =>
+    float p = core.premiumDiscount(close, f.sh, f.sl)
+    na(p) ? "" : p > 1 ? " · above range" : p < 0 ? " · below range" : p > 0.55 ? " · premium" : p < 0.45 ? " · discount" : " · EQ"
+liqTx(int side) =>
+    array<core.Pool> nq = core.nearest(side == 1 ? highPools : lowPools, close, 1, false)
+    nq.size() > 0 ? core.poolName(nq.get(0).kind, nq.get(0).side, nq.get(0).count) + " " + px(nq.get(0).level) + " (" + (side == 1 ? "+" : "−") + fmtN(math.abs(nq.get(0).level - close)) + ")" : liqReady ? "none" : "warming up"
+zNear(int k) =>
+    string a   = ""
+    string b   = ""
+    string ins = ""
+    string lst = ""
+    float  da  = 1e12
+    float  db  = 1e12
+    for z in zones
+        if z.tf == k and na(z.invT) and (showLow or grd(zScore(z)) >= 1)
+            lst += zDesc(z) + "\n"
+            if z.bot > close
+                if z.bot - close < da
+                    da := z.bot - close
+                    a  := zShort(z)
+            else if z.top < close
+                if close - z.top < db
+                    db := close - z.top
+                    b  := zShort(z)
+            else
+                ins := zShort(z)
+    [ins != "" ? "IN " + ins : a == "" and b == "" ? "no active zone" : "▲ " + (a == "" ? "—" : a) + " · ▼ " + (b == "" ? "—" : b), lst]
 
 if not na(T) and barstate.islast
-    int     sd  = pickSide()
-    core.V4 s   = sd == -1 ? shortS : longS
-    bool    hs  = sd != 0 and not na(s) and s.state >= 1 and s.state <= 4
-    int     ps  = 0
-    string  ptx = ""
-    if hs
-        [a1, a2] = scoreNow(s, na)
-        ps  := a1
-        ptx := a2
-    bool    ct = sd != 0 and isCt(sd)
-    string  cl = not hs ? "" : s.state >= 3 and ps >= devMin ? "DEVELOPING" : "WEAK"
-    core.Sig ls = bd.last
-    bool    tOpen = tradeOpen()
-    addRow(rBias, "BIAS", "30M " + clsTxt(c30, ok30) + " | 15M " + clsTxt(c15, ok15), c30 == c15 ? dirCol(c30) : neuCol, "30M bias " + fmtN(h30.bias) + " · 15M bias " + fmtN(h15.bias) + " (−1..+1; BULL / BEAR from ±" + fmtN(thr) + "). Closed HTF bars only.")
-    addRow(rStruct, "STRUCT", hs and s.state >= 2 ? "5M " + brkTxt(s.bCd) + " CONFIRMED · disp " + fmtN(s.bDs) + "×" : not ok5 ? "5M n/a on " + tfLabel : "5M " + (z5.st == 1 ? "BULLISH" : z5.st == -1 ? "BEARISH" : "—") + (na(z5.bTm) ? "" : " · last " + brkTxt(z5.bCd) + " " + fmtM(z5.bTm)), hs and s.state >= 2 ? dirCol(sd) : dirCol(z5.st), "5M structure: close beyond the last 5M swing (pivot " + str.tostring(zSwing) + "). MSS = against the previous state, BOS = with it. Used only with displacement ≥ " + fmtN(dispMin) + "×ATR and a leg that starts at the sweep.")
-    addRow(rLiq, "LIQ", hs ? (sd == 1 ? "SSL SWEPT · " : "BSL SWEPT · ") + s.sw.pools : liqReady ? "BSL " + nearTxt(highPools) + " · SSL " + nearTxt(lowPools) : "levels warming up", hs ? dirCol(sd) : neuCol, hs ? s.sgTxt : "Nearest buy-side (BSL) and sell-side (SSL) liquidity. A sweep needs a wick beyond and a close back inside with rejection; no reclaim = breakout.")
-    addRow(rZone, "ZONE", hs and s.state >= 3 ? (sd == 1 ? "BULL " : "BEAR ") + s.zName + " VALID " + px(s.zB) + "–" + px(s.zT) + (s.obOv ? " + OB" : "") + (s.state == 4 ? " · IN ZONE" : "") : hs and s.state == 2 ? "waiting for the 5M zone" : "—", hs and s.state >= 3 ? dirCol(sd) : neuCol)
-    addRow(rCisd, "CISD", hs and s.state == 4 ? "WAITING · 1M close " + (sd == 1 ? "> " + px(bearO) : "< " + px(bullO)) : tOpen ? "CONFIRMED (" + ls.id + ")" : "—", tOpen ? dirCol(ls.dir) : hs and s.state == 4 ? color.orange : neuCol)
-    addRow(rEs and useEs, "ES", not esOk ? "n/a" : sd == 0 ? str.split("BEARISH|NEUTRAL|BULLISH", "|").get(esDir + 1) + " " + str.tostring(esScore) + "/5" : imFinalTxt(sd) + " (" + str.tostring(esScore) + "/5)", not esOk ? neuCol : sd == 0 ? dirCol(esDir) : imFinal(sd) == 1 ? dirCol(sd) : imFinal(sd) < 0 ? color.orange : neuCol, "ES " + esSym + ", last closed bar: VWAP side, MSS, HH-HL / LH-LL, recent liquidity event, recent displacement. A factor in the score; strongly against holds an entry back.")
-    addRow(rSetup, "SETUP", hs ? str.tostring(ps) + "/100 " + cl + (ct ? " · CT" : "") : tOpen ? str.tostring(ls.score) + "/100 HIGH QUALITY" : "—", hs ? (cl == "DEVELOPING" ? color.orange : neuCol) : tOpen ? dirCol(ls.dir) : neuCol, hs ? "Score so far (CISD not counted yet): " + ptx + "\nHIGH QUALITY needs the full chain and " + str.tostring(hqMin + (ct ? ctExtra : 0)) + "+. Not a probability." : "")
-    addRow(rStatus, "STATUS", tOpen ? "IN TRADE " + (ls.dir == 1 ? "LONG" : "SHORT") + " · " + core.sigStatusText(ls.status) : hs ? (cl == "DEVELOPING" ? "DEVELOPING " : "WATCHING ") + (sd == 1 ? "LONG" : "SHORT") + " · missing: " + core.v4Missing(s, z5) : viewMode ? "VIEW ONLY on " + tfLabel + " · entries on 1m" : "NEUTRAL · waiting for a sweep", tOpen ? dirCol(ls.dir) : hs ? color.new(dirCol(sd), 20) : neuCol, (hs ? s.id + " · " + s.why + "\n\n" : "") + (bd.skip == "" ? "" : "Last rejected / ended: " + fmtT(bd.skipT) + " · " + bd.skip))
-    addRow(rTrade and not na(ls), "TRADE", na(ls) ? "" : (tOpen ? "" : "LAST ") + sigLabel(ls) + " · E " + px(ls.entry) + " · SL " + px(ls.stop) + " · TP1 " + px(ls.tp1) + " · TP2 " + px(ls.tp2) + (tOpen ? "" : " · " + core.sigStatusText(ls.status)), na(ls) ? neuCol : tOpen ? dirCol(ls.dir) : neuCol, na(ls) ? "" : ls.id + " · " + fmtT(ls.t) + "\n" + planText(ls) + "\n\n" + ls.reason)
-    table.clear(T, 0, 0, 1, 8)
+    bool   full  = dbMode == "Full"
+    string sesN  = inOR ? "NY · OR forming" : inNY ? "NEW YORK" : inLon ? "LONDON" : inAsia ? "ASIA" : inON ? "PRE-NY" : "OFF-HOURS"
+    string dNow  = str.format_time(time, "yyyyMMdd", sTz)
+    bool   orDn  = not inOR and not na(orT0) and str.format_time(orT0, "yyyyMMdd", sTz) == dNow and not na(sOR.hi)
+    float  orHi  = inOR ? (sOR.inSess ? math.max(sOR.hi, high) : high) : sOR.hi
+    float  orLo  = inOR ? (sOR.inSess ? math.min(sOR.lo, low) : low) : sOR.lo
+    string orTx  = inOR ? "FORMING " + px(orLo) + "–" + px(orHi) : orDn ? "FROZEN " + px(orLo) + "–" + px(orHi) + " · mid " + px((orHi + orLo) / 2) + " · price " + (close > orHi ? "above" : close < orLo ? "below" : "inside") : "not formed yet today (" + sessOR + ")"
+    [z15t, z15all] = zNear(3)
+    addRow(true, "SESSION", sesN + " · " + fmtM(time) + (execTf ? "" : " · " + tfLabel + " chart: 1M layer off"), neuCol, "Session windows (" + sTz + "): Asia " + sessAsia + " · London " + sessLon + " · New York " + sessNY + " · OR " + sessOR + ". Analysis only: this panel never says buy or sell.")
+    addRow(full, "4H", not ok4 ? "n/a on " + tfLabel : clsTxt(cls4) + " · " + brkTx(f4, true) + locTx(f4), dirCol(cls4), "4H bias " + fmtN(h4.bias) + " (structure + EMA trend, −1..+1; BULL / BEAR from ±0.25) · 4H structure " + stTx(f4.st) + " · last swing H " + px(f4.sh) + " / L " + px(f4.sl) + ". Last closed 4H bar only.")
+    addRow(full, "1H", not ok1h ? "n/a on " + tfLabel : stTx(f1h.st) + " · " + brkTx(f1h, true) + locTx(f1h), dirCol(f1h.st), "1H structure: close beyond the last confirmed 1H swing (pivot " + str.tostring(mSwing) + "). MSS = against the previous state, BOS = with it. Bias " + clsTxt(cls1h) + " (" + fmtN(h1h.bias) + ").")
+    addRow(full, "15M", not ok15 ? "n/a on " + tfLabel : z15t, neuCol, z15all == "" ? "No 15M zone passes the quality filter." : z15all)
+    addRow(full, "5M", not ok5 ? "n/a on " + tfLabel : stTx(f5.st) + " · " + brkTx(f5, false) + (na(f5.bDs) ? "" : " · disp " + fmtN(f5.bDs) + "×") + (na(f5.cTm) ? "" : " · CISD" + (f5.cDir == 1 ? "↑ " : "↓ ") + fmtM(f5.cTm)), dirCol(f5.st), "5M structure, displacement of the last break (strongest body of its last 3 bars, in 5M ATR) and the last 5M CISD.")
+    addRow(true, "LIQ ↑", liqTx(1), bearCol, "Nearest significant buy-side liquidity above price: session / day / week levels, EQH, 15M / 1H / 4H swing highs (plain 1M / 5M swings not counted).")
+    addRow(true, "LIQ ↓", liqTx(-1), bullCol, "Nearest significant sell-side liquidity below price.")
+    addRow(full, "OR", orTx, inOR ? color.orange : neuCol, "NY opening range " + sessOR + " (" + sTz + "): developing during the window, frozen from its end.")
+    table.clear(T, 0, 0, 1, 7)
     for [k, nm] in rowN
         table.cell(T, 0, k, nm, text_color = color.new(color.white, 50), text_size = tSize, text_halign = text.align_left)
         table.cell(T, 1, k, rowT.get(k), text_color = rowC.get(k), text_size = tSize, text_halign = text.align_left, tooltip = rowP.get(k))
-// @@ind-only end

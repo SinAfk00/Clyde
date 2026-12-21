@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Builds the paste-ready files from the sources.
-- pine/MNQ_Engine_SingleFile.pine    indicator with the library inlined (one paste)
-- pine/MNQ_Strategy.pine             strategy that imports the library
-- pine/MNQ_Strategy_SingleFile.pine  strategy with the library inlined (one paste)
-The library (pine/MNQCore.pine) and pine/MNQ_Engine.pine stay the source of truth."""
+"""Builds the paste-ready file from the sources.
+- pine/MNQ_Engine_SingleFile.pine    MNQ Map indicator with the library inlined (one paste)
+The library (pine/MNQCore.pine) and pine/MNQ_Engine.pine stay the source of truth.
+v5 (MNQ Map) is analysis only: there is no strategy build any more. The v4 / v3 / v1
+builds are kept in pine/archive/."""
 import re, pathlib
 root = pathlib.Path(__file__).resolve().parent.parent
 lib = (root / "pine/MNQCore.pine").read_text().split("\n")
 ind = (root / "pine/MNQ_Engine.pine").read_text().split("\n")
-appendix = (root / "pine/strategy_appendix.pine").read_text()
 
 body = []
 for ln in lib:
@@ -94,68 +93,5 @@ single = "\n".join(inline(single))
 check(single)
 (root / "pine/MNQ_Engine_SingleFile.pine").write_text(single)
 
-# Strategy (imports the library)
-STRAT = ('strategy("MNQ Strategy · v4 (backtest)", shorttitle = "MNQ BT", overlay = true, '
-         'max_lines_count = 500, max_labels_count = 500, max_boxes_count = 100, '
-         'initial_capital = 10000, currency = currency.USD, pyramiding = 0, '
-         'default_qty_type = strategy.fixed, default_qty_value = 1, '
-         'commission_type = strategy.commission.cash_per_contract, commission_value = 0.62, '
-         'slippage = 1, process_orders_on_close = false, calc_on_every_tick = false)')
-# The strategy leaves out display-only sections (board, drawings, intrabar preview,
-# news alerts): TradingView limits a script to about 100,000 compiled tokens.
-def strip_ind_only(lines):
-    out, skip = [], False
-    for ln in lines:
-        if ln.startswith("// @@ind-only begin"):
-            skip = True
-            continue
-        if ln.startswith("// @@ind-only end"):
-            skip = False
-            continue
-        if not skip:
-            out.append(ln)
-    assert not skip
-    return out
-
-def drop_unused_functions(lines):
-    """Removes top-level functions that nothing calls any more (repeated until stable)."""
-    FN = re.compile(r"^([A-Za-z_]\w*)\s*\(.*\)\s*=>")
-    while True:
-        spans, i = [], 0
-        while i < len(lines):
-            m = FN.match(lines[i])
-            if m:
-                j = i + 1
-                while j < len(lines) and (lines[j].startswith((" ", "\t")) or not lines[j].strip()) and not (not lines[j].strip() and j + 1 < len(lines) and not lines[j + 1].startswith((" ", "\t"))):
-                    j += 1
-                spans.append((m.group(1), i, j))
-                i = j
-            else:
-                i += 1
-        code = "\n".join(l.split("//")[0] for l in lines if not l.lstrip().startswith("//"))
-        dead = [sp for sp in spans if len(re.findall(r"(?<![.\w])" + sp[0] + r"\b", code)) == 1]
-        if not dead:
-            return lines
-        drop = set()
-        for _, i, j in dead:
-            drop |= set(range(i, j))
-        lines = [l for k, l in enumerate(lines) if k not in drop]
-
-strat = []
-for ln in strip_ind_only(ind):
-    if ln.startswith("indicator("):
-        ln = STRAT
-    if ln.startswith("bool   allowView "):
-        ln = "bool   allowView        = false   // backtest: 1m only (signals and fills exist only on a 1m chart)"
-    strat.append(ln)
-assert any(l.startswith("bool   allowView        = false") for l in strat)
-strat = "\n".join(drop_unused_functions(strat + appendix.split("\n")))
-(root / "pine/MNQ_Strategy.pine").write_text(strat)
-
-strat_single = "\n".join(inline(strat.split("\n")))
-strat_single = strat_single.replace('strategy("MNQ Strategy · v4 (backtest)", shorttitle = "MNQ BT"',
-                                    'strategy("MNQ Strategy · v4 (single file · backtest)", shorttitle = "MNQ BT 1F"', 1)
-check(strat_single)
-(root / "pine/MNQ_Strategy_SingleFile.pine").write_text(strat_single)
-for f in ["MNQ_Engine_SingleFile", "MNQ_Strategy", "MNQ_Strategy_SingleFile"]:
+for f in ["MNQ_Engine_SingleFile"]:
     print(f, (root / f"pine/{f}.pine").read_text().count("\n") + 1, "lines")
