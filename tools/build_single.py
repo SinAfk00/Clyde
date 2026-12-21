@@ -95,7 +95,7 @@ check(single)
 (root / "pine/MNQ_Engine_SingleFile.pine").write_text(single)
 
 # Strategy (imports the library)
-STRAT = ('strategy("MNQ Strategy · v3 (backtest)", shorttitle = "MNQ BT", overlay = true, '
+STRAT = ('strategy("MNQ Strategy · v4 (backtest)", shorttitle = "MNQ BT", overlay = true, '
          'max_lines_count = 500, max_labels_count = 500, max_boxes_count = 100, '
          'initial_capital = 10000, currency = currency.USD, pyramiding = 0, '
          'default_qty_type = strategy.fixed, default_qty_value = 1, '
@@ -153,8 +153,8 @@ strat = "\n".join(drop_unused_functions(strat + appendix.split("\n")))
 (root / "pine/MNQ_Strategy.pine").write_text(strat)
 
 strat_single = "\n".join(inline(strat.split("\n")))
-strat_single = strat_single.replace('strategy("MNQ Strategy · v3 (backtest)", shorttitle = "MNQ BT"',
-                                    'strategy("MNQ Strategy · v3 (single file · backtest)", shorttitle = "MNQ BT 1F"', 1)
+strat_single = strat_single.replace('strategy("MNQ Strategy · v4 (backtest)", shorttitle = "MNQ BT"',
+                                    'strategy("MNQ Strategy · v4 (single file · backtest)", shorttitle = "MNQ BT 1F"', 1)
 check(strat_single)
 (root / "pine/MNQ_Strategy_SingleFile.pine").write_text(strat_single)
 for f in ["MNQ_Engine_SingleFile", "MNQ_Strategy", "MNQ_Strategy_SingleFile"]:

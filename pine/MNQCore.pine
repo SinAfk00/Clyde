@@ -1,5 +1,5 @@
 //@version=6
-// @description MNQ core detection library, shared by the indicator and the (later) strategy. Phase 2: HTF bias engine. Phase 3: liquidity pools, equal highs/lows, sweep classification, RVOL baseline. Phase 4: estimated order flow (Tier C). Phases 5-6: 1M execution, risk, score. V2: three entry models (early, confirmed, continuation) with weighted confluence and A+/A/B grades. V3: NY opening range feed (09:30-09:45 New York), ORB model, news-code parser and news/macro score points. Structure + trend score per HTF, combined bias, alignment, bias label, setup trend tag, premium/discount. All values come from CONFIRMED higher-timeframe bars only. The bias is information only: it never gates a setup.
+// @description MNQ core detection library, shared by the indicator and the strategy. HTF bias engine (structure + trend); liquidity pools, equal highs/lows, sweep classification, RVOL baseline; trade plan (structural stop, room, TP1/TP2, size) and signal tracking. V4: multi-timeframe confluence engine: 15M / 5M zone feed (FVG, IFVG, order blocks, MSS / BOS with displacement), the sweep → 5M MSS → 5M zone → return → 1M CISD chain, and a weighted 0-100 score (not a probability). No footprint: nothing here calls request.footprint.
 library("MNQCore", overlay = true)
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1702,19 +1702,6 @@ export type Rev
     int        rearmBar
     bool       ctxOk     = false
 
-// @type Continuation state for one side.
-// @field dir +1 long, -1 short.
-// @field touchBar Last bar that touched a pullback zone.
-// @field pbExt Pullback extreme since the touch window began (stop anchor).
-// @field zones Zones touched in this pullback ("VWAP", "FVG", "local sweep").
-// @field lastSigBar Bar of the last continuation signal on this side.
-export type Cont
-    int    dir
-    int    touchBar
-    float  pbExt
-    string zones = ""
-    int    lastSigBar
-
 // @type Context used by the v2 score.
 // @field h5State 5M structure state (+1 / -1 / 0).
 // @field trendTag HTF trend tag of the setup direction (+1 / 0 / -1).
@@ -1938,65 +1925,6 @@ export revWhy(Rev r, float lastH, float lastL, int bi, V2Params p) =>
         s := "CONFIRMED: MSS ✓ → retest " + r.zoneName + " " + fmtPt(r.zoneBot) + "–" + fmtPt(r.zoneTop) + ", then a " + (d == 1 ? "bullish" : "bearish") + " close (" + str.tostring(math.max(0, p.retestExpiry - (bi - r.mssBar))) + " bars left)"
     s
 
-zoneAdd(string z, string n) => str.contains(z, n) ? z : z == "" ? n : z + " + " + n
-
-// @function Advances a continuation state by one confirmed bar (or a COPY by the live bar).
-// @param c Cont.
-// @param b Bar values.
-// @param p V2Params.
-// @param biasOk Bias established in c.dir (5M structure, VWAP side, HTF not opposite).
-// @param touchVw The bar traded into the VWAP band.
-// @param touchFvg The bar traded into an open FVG in c.dir.
-// @param touchLiq The bar swept a local / 1M swing pool against c.dir and closed back.
-// @param pbDepth Distance from the recent extreme (20 bars) to this bar's low (high for shorts).
-// @param vwap VWAP.
-// @param structLvl 5M swing that invalidates the trend (last 5M swing low for longs).
-// @param allowEntry false while warming up.
-// @returns 0 nothing · 1 CONTINUATION trigger (caller runs v2Entry).
-export contStep(Cont c, V2Bar b, V2Params p, bool biasOk, bool touchVw, bool touchFvg, bool touchLiq, float pbDepth, float vwap, float structLvl, bool allowEntry) =>
-    int  d      = c.dir
-    bool broken = not na(structLvl) and (d == 1 ? b.l < structLvl : b.h > structLvl)
-    bool live   = biasOk and not broken
-    bool anyT   = live and (touchVw or touchFvg or touchLiq) and not na(pbDepth) and pbDepth >= p.pbMinAtr * b.sAtr
-    bool fresh  = anyT and (na(c.touchBar) or b.bi - c.touchBar > p.pbWindow)
-    c.zones    := fresh ? "" : c.zones
-    c.pbExt    := fresh ? na : c.pbExt
-    c.touchBar := anyT ? b.bi : c.touchBar
-    c.zones    := anyT and touchVw ? zoneAdd(c.zones, "VWAP") : c.zones
-    c.zones    := anyT and touchFvg ? zoneAdd(c.zones, "FVG") : c.zones
-    c.zones    := anyT and touchLiq ? zoneAdd(c.zones, "local sweep") : c.zones
-    // Inside the pullback window: track the pullback extreme. Otherwise the pullback is reset.
-    bool inW = live and not na(c.touchBar) and b.bi - c.touchBar <= p.pbWindow
-    c.pbExt    := inW ? (na(c.pbExt) ? (d == 1 ? b.l : b.h) : d == 1 ? math.min(c.pbExt, b.l) : math.max(c.pbExt, b.h)) : na
-    c.touchBar := inW ? c.touchBar : na
-    c.zones    := inW ? c.zones : ""
-    bool trig = (d == 1 ? b.c > b.ph and b.c > b.o and b.c > vwap : b.c < b.pl and b.c < b.o and b.c < vwap) and math.abs(b.c - b.o) >= p.contBody * b.sAtr
-    bool cool = na(c.lastSigBar) or b.bi - c.lastSigBar > p.contCooldown
-    int  ev   = inW and trig and cool and allowEntry ? 1 : 0
-    ev
-
-// @function What a continuation still needs (dashboard text).
-// @param c Cont.
-// @param biasOk Bias established.
-// @param biasWhy Why the bias is not established.
-// @param lastH High of the last closed bar.
-// @param lastL Low of the last closed bar.
-// @param pbDepth Current pullback depth.
-// @param sAtr Session ATR.
-// @param bi Current bar index.
-// @param p V2Params.
-// @returns Text.
-export contWhy(Cont c, bool biasOk, string biasWhy, float lastH, float lastL, float pbDepth, float sAtr, int bi, V2Params p) =>
-    int    d = c.dir
-    string s = ""
-    if not biasOk
-        s := "CONTINUATION ✗ " + biasWhy
-    else if na(c.touchBar)
-        s := "CONTINUATION: trend ✓ → wait for a pullback into VWAP / FVG / local " + (d == 1 ? "low" : "high") + " (pullback " + fmtPt(sAtr > 0 ? pbDepth / sAtr : na) + "×ATR, need " + fmtPt(p.pbMinAtr) + ")"
-    else
-        s := "CONTINUATION: in zone (" + c.zones + ") → close " + (d == 1 ? "> " + fmtPt(lastH) : "< " + fmtPt(lastL)) + " with body ≥ " + fmtPt(p.contBody * sAtr) + " pt (" + str.tostring(math.max(0, p.pbWindow - (bi - c.touchBar))) + " bars left)"
-    s
-
 // @function Builds the trade plan: structural stop, risk limits, room to the nearest opposing pool, TP1 / TP2, size. No signal when there is no logical stop or not enough room.
 // @param model 1 / 2 / 3.
 // @param dir +1 / -1.
@@ -2142,7 +2070,7 @@ export gradeText(int g) =>
 // @param m Model code.
 // @returns Text.
 export modelText(int m) =>
-    string s = m == 1 ? "EARLY" : m == 2 ? "CONFIRMED" : m == 3 ? "CONTINUATION" : m == 4 ? "ORB" : "LEGACY"
+    string s = m == 5 ? "MTF CHAIN" : m == 1 ? "EARLY" : m == 2 ? "CONFIRMED" : m == 3 ? "CONTINUATION" : m == 4 ? "ORB" : "LEGACY"
     s
 
 // @function Signal status text.
@@ -2171,294 +2099,396 @@ export sigTrack(Sig s, float h, float l, int bi, int maxBars) =>
 
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  V3: NY OPENING RANGE, ORB MODEL, NEWS CODE
+//  V4: MULTI-TIMEFRAME CONFLUENCE ENGINE (30M → 15M → 5M → 1M)
+//  30M / 15M  bias and structure (htfEngine) · 15M / 5M zones and MSS (zoneFeed)
+//  1M chain   sweep → 5M MSS/BOS with displacement from the sweep leg → 5M
+//             FVG / IFVG / OB of that leg → return into the zone → 1M CISD.
+//  Every HTF value is the last CLOSED HTF bar (expr[1] + lookahead_on).
+//  Score: weighted factors normalised to 0..100. Uncalibrated priors: it ranks
+//  setups, it is NOT a win probability.
 // ═══════════════════════════════════════════════════════════════════════════
 
-// @function Opening-range feed for a 15-minute request from a chart at or below 15m. The 09:30 New York 15m bar IS the 09:30-09:45 range (CME 15m bars start at 18:00 New York, so one opens at 09:30 all year, DST included). Returns the state of the PREVIOUS 15m bar: requested with lookahead_on, a chart bar sees the range from 09:45 on, never earlier.
-// @returns [ORH, ORL, range start time]
-export orFeed() =>
-    var float h = na
-    var float l = na
-    var int   t = na
-    if hour(time, "America/New_York") == 9 and minute(time, "America/New_York") == 30
-        h := high
-        l := low
-        t := time
-    [h[1], l[1], t[1]]
+// One side of zoneFeed. d = +1: bullish FVG, bullish OB and the BEARISH IFVG made when that FVG fails;
+// d = -1 the mirror. Function-local var state is kept separately for each call.
+zSide(int d, bool disp1, float fvgMin, float atr, int life, bool brk) =>
+    float gTop = d == 1 ? low : low[2]
+    float gBot = d == 1 ? high[2] : high
+    bool  nF   = disp1 and (close[1] - open[1]) * d > 0 and gTop - gBot >= fvgMin
+    var float fT = na
+    var float fB = na
+    var int   fTm = na
+    var float fQ = na
+    var int   fBar = na
+    var float iT = na
+    var float iB = na
+    var int   iTm = na
+    var int   iBar = na
+    var float oT = na
+    var float oB = na
+    var int   oTm = na
+    var int   oBar = na
+    var float cH = na
+    var float cL = na
+    var int   cTm = na
+    var float pH = na
+    var float pL = na
+    var int   pTm = na
+    // OB candidate: the last candle against d at or before the first candle of a new FVG
+    bool  opp = (close - open) * d < 0
+    cH  := opp ? high : cH
+    cL  := opp ? low : cL
+    cTm := opp ? time : cTm
+    pH  := nF ? cH[2] : pH
+    pL  := nF ? cL[2] : pL
+    pTm := nF ? cTm[2] : pTm
+    int  sB   = ta.barssince(brk)
+    int  sF   = ta.barssince(nF)
+    bool prom = not na(pH) and ((nF and sB <= 2) or (brk and sF <= 3))
+    // A close through the FVG's far edge flips it into an IFVG of the other polarity; a full fill removes it.
+    bool flip  = not na(fT) and (close - (d == 1 ? fB : fT)) * d < 0
+    bool full  = not na(fT) and ((d == 1 ? low : high) - (d == 1 ? fB : fT)) * d <= 0
+    bool iDead = not na(iT) and ((close - (d == 1 ? iT : iB)) * d > 0 or bar_index - iBar > life)
+    bool oDead = not na(oT) and ((close - (d == 1 ? oB : oT)) * d < 0 or bar_index - oBar > life)
+    iT   := flip ? fT : iDead ? na : iT
+    iB   := flip ? fB : iDead ? na : iB
+    iTm  := flip ? time : iTm
+    iBar := flip ? bar_index : iBar
+    bool fDead = full or bar_index - fBar > life
+    fT   := nF ? gTop : fDead ? na : fT
+    fB   := nF ? gBot : fDead ? na : fB
+    fTm  := nF ? time[2] : fTm
+    fQ   := nF ? (gTop - gBot) / atr : fQ
+    fBar := nF ? bar_index : fBar
+    oT   := prom ? pH : oDead ? na : oT
+    oB   := prom ? pL : oDead ? na : oB
+    oTm  := prom ? pTm : oTm
+    oBar := prom ? bar_index : oBar
+    [fT[1], fB[1], fTm[1], fQ[1], iT[1], iB[1], iTm[1], oT[1], oB[1], oTm[1]]
 
-// @function Opening-range feed for a chart ABOVE 15m (requested with lookahead_off, so it reads the last closed 15m bar inside the chart bar). The range is stored on the 15m bar after it (09:45), from closed values only.
-// @returns [ORH, ORL, range start time]
-export orFeedLtf() =>
-    var float h = na
-    var float l = na
-    var int   t = na
-    if hour(time[1], "America/New_York") == 9 and minute(time[1], "America/New_York") == 30
-        h := high[1]
-        l := low[1]
-        t := time[1]
-    [h, l, t]
+// @function Structure + zone feed of one higher timeframe (15M, 5M). Use ONLY as request.security(sym, tf, zoneFeed(...), lookahead = barmerge.lookahead_on): every element is the last CLOSED bar.
+// Structure: a close beyond the last confirmed swing (pivot swLen). Against the state = MSS (code ±2), with it = BOS (±1). Displacement = strongest body of the last 3 bars in the break direction, in ATR.
+// FVG: 3-bar gap whose middle bar is a displacement candle (body ≥ dispAtr × ATR and ≥ 50% of its range) and gap ≥ fvgAtr × ATR. Removed when fully filled, closed through or older than life bars.
+// IFVG: a VALID FVG closed through flips polarity. Removed on a close back through it or after life bars.
+// OB: the last opposite candle before a displacement leg that left a valid FVG AND broke structure within 3 bars. Removed on a close beyond it or after life bars.
+// @param swLen Pivot length.
+// @param dispAtr Displacement body in ATR(14).
+// @param fvgAtr Minimum FVG size in ATR(14).
+// @param life Bars a zone stays valid.
+// @returns [state, swingHigh, swingLow, breakTime, breakCode, breakLevel, breakLegExtreme, breakDisp, atr, closeTime, then bull FVG top/bot/time/size, bull IFVG top/bot/time, bull OB top/bot/time, then the same for bear].
+export zoneFeed(simple int swLen, float dispAtr, float fvgAtr, int life) =>
+    float atr  = ta.atr(14)[1]
+    float ph   = ta.pivothigh(high, swLen, swLen)
+    float pl   = ta.pivotlow(low, swLen, swLen)
+    float lowN = ta.lowest(low, swLen + 1)
+    float hiN  = ta.highest(high, swLen + 1)
+    float bU   = ta.highest(close - open, 3)
+    float bD   = -ta.lowest(close - open, 3)
+    var float sh  = na
+    var float sl  = na
+    var bool  shU = true
+    var bool  slU = true
+    var float loS = na
+    var float hiS = na
+    var int   st  = 0
+    var int   bTm = na
+    var int   bCd = 0
+    var float bLv = na
+    var float bEx = na
+    var float bDs = na
+    bool up = not shU and close > sh
+    bool dn = not slU and close < sl
+    up := up and (not dn or close >= open)
+    dn := dn and not up
+    int code = up ? (st == 1 ? 1 : 2) : dn ? (st == -1 ? -1 : -2) : 0
+    bTm := code != 0 ? time : bTm
+    bCd := code != 0 ? code : bCd
+    bLv := up ? sh : dn ? sl : bLv
+    bEx := up ? math.min(nz(loS, low), low) : dn ? math.max(nz(hiS, high), high) : bEx
+    bDs := up ? bU / atr : dn ? bD / atr : bDs
+    st  := code > 0 ? 1 : code < 0 ? -1 : st
+    shU := shU or up
+    slU := slU or dn
+    sh  := na(ph) ? sh : ph
+    shU := na(ph) ? shU : false
+    loS := na(ph) ? math.min(nz(loS, low), low) : lowN
+    sl  := na(pl) ? sl : pl
+    slU := na(pl) ? slU : false
+    hiS := na(pl) ? math.max(nz(hiS, high), high) : hiN
+    float b1 = math.abs(close[1] - open[1])
+    bool  d1 = b1 >= dispAtr * atr[1] and b1 >= 0.5 * (high[1] - low[1])
+    [uFT, uFB, uFTm, uFQ, dIT, dIB, dITm, uOT, uOB, uOTm] = zSide(1, d1, fvgAtr * atr, atr, life, code > 0)
+    [dFT, dFB, dFTm, dFQ, uIT, uIB, uITm, dOT, dOB, dOTm] = zSide(-1, d1, fvgAtr * atr, atr, life, code < 0)
+    float shO = shU ? na : sh
+    float slO = slU ? na : sl
+    [st[1], shO[1], slO[1], bTm[1], bCd[1], bLv[1], bEx[1], bDs[1], atr, time_close[1], uFT, uFB, uFTm, uFQ, uIT, uIB, uITm, uOT, uOB, uOTm, dFT, dFB, dFTm, dFQ, dIT, dIB, dITm, dOT, dOB, dOTm]
 
-// @type One economic event or release from the news code.
-// @field t Release time (UNIX ms).
-// @field name Event name as the source gives it.
-// @field impact "H" high · "M" medium · "L" low.
-// @field actual Actual figure as published ("" before the release or when the source has none).
-// @field forecast Consensus forecast ("" if none).
-// @field previous Previous figure ("" if none).
-// @field interp Interpretation for Nasdaq from the companion: +1 bullish · -1 bearish · 0 neutral · na unknown.
-// @field source Data source name.
-export type NewsEv
-    int    t
-    string name
-    string impact   = "M"
-    string actual   = ""
-    string forecast = ""
-    string previous = ""
-    int    interp
-    string source   = ""
+// @type One HTF zone feed (built by the indicator from zoneFeed). u* = bullish zones, d* = bearish zones. F = FVG, I = IFVG, O = OB; T / B / Tm = top / bottom / time; FQ = FVG size in ATR.
+// @field st Structure state (+1 / -1 / 0).
+// @field sh Last unbroken swing high (na if broken).
+// @field sl Last unbroken swing low.
+// @field bTm Time of the last structure break bar.
+// @field bCd Last break: ±2 MSS, ±1 BOS.
+// @field bLv Level it broke.
+// @field bEx Extreme of the leg that broke it (its origin).
+// @field bDs Displacement of the break, body in ATR.
+// @field atr ATR(14) of that timeframe.
+// @field tc Close time of the last closed bar.
+// @field ms Bar length in ms.
+export type HtfZones
+    int   st
+    float sh
+    float sl
+    int   bTm
+    int   bCd
+    float bLv
+    float bEx
+    float bDs
+    float atr
+    int   tc
+    float uFT
+    float uFB
+    int   uFTm
+    float uFQ
+    float uIT
+    float uIB
+    int   uITm
+    float uOT
+    float uOB
+    int   uOTm
+    float dFT
+    float dFB
+    int   dFTm
+    float dFQ
+    float dIT
+    float dIB
+    int   dITm
+    float dOT
+    float dOB
+    int   dOTm
+    int   ms
 
-// @type Parsed news code (companion output or typed by hand).
-// @field ok At least one field was read.
-// @field err Parse problems ("" when none).
-// @field gen When the code was generated (UNIX ms). Typed codes without gen= use 09:15 New York of that day.
-// @field genTyped true when gen= was missing.
-// @field day Trading day the code is for (New York date, yyyy-MM-dd).
-// @field score News score -100..+100 (na when none).
-// @field src Sources named in the code.
-// @field hl Newest headline.
-// @field hlSrc Its source.
-// @field hlT Its publication time (UNIX ms).
-// @field hlInterp Its interpretation (+1 / 0 / -1 / na).
-// @field evs Events, in the order given.
-export type NewsPack
-    bool          ok       = false
-    string        err      = ""
-    int           gen
-    bool          genTyped = false
-    string        day      = ""
-    float         score
-    string        src      = ""
-    string        hl       = ""
-    string        hlSrc    = ""
-    int           hlT
-    int           hlInterp
-    array<NewsEv> evs
+// @function Is price inside (or touching) a zone of direction d on this HTF? Used for the 15M point of interest.
+// @param z HtfZones.
+// @param d +1 bullish zones, -1 bearish.
+// @param h Bar high.
+// @param l Bar low.
+// @param before Only zones formed before this time count (a separate, earlier event).
+// @returns Name of the zone ("FVG", "IFVG", "OB") or "".
+export zoneHit(HtfZones z, int d, float h, float l, int before) =>
+    array<float> tp = d == 1 ? array.from(z.uFT, z.uIT, z.uOT) : array.from(z.dFT, z.dIT, z.dOT)
+    array<float> bt = d == 1 ? array.from(z.uFB, z.uIB, z.uOB) : array.from(z.dFB, z.dIB, z.dOB)
+    array<int>   tm = d == 1 ? array.from(z.uFTm, z.uITm, z.uOTm) : array.from(z.dFTm, z.dITm, z.dOTm)
+    string nm = ""
+    for i = 0 to 2
+        nm := nm == "" and not na(tp.get(i)) and tm.get(i) < before and l <= tp.get(i) and h >= bt.get(i) ? str.split("FVG,IFVG,OB", ",").get(i) : nm
+    nm
 
-// Text without leading / trailing spaces ("" when blank).
-trimS(string x) => str.match(x, "\\S(?:.*\\S)?")
+// @type V4 chain settings.
+// @field brkWin 1m bars after the sweep for the 5M structure break.
+// @field connAtr The leg that breaks 5M structure must start within x × 5M ATR of the sweep extreme.
+// @field dispMin 5M break displacement: body ≥ x × 5M ATR.
+// @field fvgAtr 5M FVG minimum size in ATR (also the zoneFeed setting).
+// @field zoneWait 1m bars after the break for its 5M zone.
+// @field retWin The return into the zone must come within N 1m bars.
+// @field cisdWin The CISD must come within N 1m bars of the first touch.
+// @field cisdBody CISD bar body ≥ x × session ATR.
+// @field rearmMax Times a setup may re-arm on a fresh 5M break.
+// @field w Weights: HTF, liquidity, sweep, MSS, displacement, zone, OB, CISD, location, session.
+export type V4Params
+    int       brkWin   = 60
+    float     connAtr  = 0.5
+    float     dispMin  = 1.0
+    float     fvgAtr   = 0.3
+    int       zoneWait = 10
+    int       retWin   = 45
+    int       cisdWin  = 20
+    float     cisdBody = 0.3
+    int       rearmMax = 2
+    array<int> w
 
-newsTime(string tok, int y, int m, int d) =>
-    array<string> hm = str.split(tok, ":")
-    bool  isHm = str.contains(tok, ":") and hm.size() == 2
-    float hh   = isHm ? str.tonumber(hm.get(0)) : na
-    float mi   = isHm ? str.tonumber(hm.get(1)) : na
-    float u    = str.contains(tok, ":") ? na : str.tonumber(tok)
-    int   res  = not na(hh) and not na(mi) and not na(y) ? timestamp("America/New_York", y, m, d, int(hh), int(mi)) : not na(u) ? int(u) * 1000 : na
-    res
+// @type One v4 setup (one direction, one sweep).
+// @field id Setup ID (sweep ID, "-R1" … after a re-arm).
+// @field dir +1 long, -1 short.
+// @field sw The sweep that started it.
+// @field sg Sweep grade (2 strong, 1 acceptable).
+// @field sgTxt Sweep grade checklist.
+// @field state 1 waiting for the 5M break · 2 break done, waiting for its zone · 3 zone armed, waiting for the return · 4 in the zone, waiting for the 1M CISD · 5 signalled · -1 ended.
+// @field bar0 Bar the current window started.
+// @field bTm 5M break bar time.
+// @field bCd 5M break code (±2 MSS, ±1 BOS).
+// @field bLv Level broken.
+// @field bDs Break displacement (body / 5M ATR).
+// @field bBar 1m bar the break was seen.
+// @field zT Zone top.
+// @field zB Zone bottom.
+// @field zName "FVG", "IFVG" or "OB".
+// @field zQ FVG size in 5M ATR.
+// @field zTm Zone time.
+// @field obOv A 5M OB overlaps the FVG / IFVG.
+// @field zBar 1m bar the zone was armed.
+// @field tBar 1m bar of the first touch.
+// @field tExt Extreme since the touch (stop anchor).
+// @field rearms Re-arms so far.
+// @field why Last state change, or why it ended.
+// @field devBar Bar the DEVELOPING alert was sent.
+export type V4
+    string     id
+    int        dir
+    SweepEvent sw
+    int        sg
+    string     sgTxt = ""
+    int        state = 1
+    int        bar0
+    int        bTm
+    int        bCd   = 0
+    float      bLv
+    float      bDs
+    int        bBar
+    float      zT
+    float      zB
+    string     zName = ""
+    float      zQ
+    int        zTm
+    bool       obOv  = false
+    int        zBar
+    int        tBar
+    float      tExt
+    int        rearms = 0
+    string     why   = ""
+    int        devBar
 
-// Field i of a ~ list, trimmed ("" when missing).
-fld(array<string> f, int i) => f.size() > i ? trimS(f.get(i)) : ""
+v4End(V4 s, string why) =>
+    s.state := -1
+    s.why   := why
+    -1
 
-newsInt(string tok) =>
-    string t = str.replace_all(tok, "+", "")
-    float  v = str.tonumber(t)
-    int    r = na(v) ? na : int(v)
-    r
-
-// @function Parses the news code. Fields are separated by | or new lines; values inside a field by ~.
-//   MNQNEWS1 | gen=<unix s> | day=<yyyy-MM-dd> | score=<-100..100> | src=<names>
-//   hl=<headline>~<source>~<unix s>~<+1/0/-1>
-//   ev=<unix s or HH:MM New York>~<name>~<H/M/L>~<actual>~<forecast>~<previous>~<+1/0/-1>~<source>
-//   Nothing is invented: a missing field stays empty.
-// @param code The text from the input.
-// @param nowT Current time (timenow), used only for the default day.
-// @returns NewsPack.
-export parseNews(string code, int nowT) =>
-    NewsPack p = NewsPack.new(evs = array.new<NewsEv>())
-    string c = str.replace_all(str.replace_all(code, "\r", ""), "\n", "|")
-    array<string> parts = str.split(c, "|")
-    string dayS = na(nowT) ? "" : str.format_time(nowT, "yyyy-MM-dd", "America/New_York")
-    for tk in parts
-        string s0 = trimS(tk)
-        dayS := str.startswith(s0, "day=") ? trimS(str.substring(s0, 4)) : dayS
-    string d10 = str.length(dayS) >= 10 ? dayS : "xxxx-xx-xx"
-    int y  = int(str.tonumber(str.substring(d10, 0, 4)))
-    int mo = int(str.tonumber(str.substring(d10, 5, 7)))
-    int dd = int(str.tonumber(str.substring(d10, 8, 10)))
-    p.day := dayS
-    p.err := na(y) or na(mo) or na(dd) ? "day= must be yyyy-MM-dd" : ""
-    for tk in parts
-        string s0 = trimS(tk)
-        int    eq = nz(str.pos(s0, "="), -1)
-        string k  = eq > 0 ? str.lower(trimS(str.substring(s0, 0, eq))) : ""
-        string v  = eq > 0 ? trimS(str.substring(s0, eq + 1)) : ""
-        float  nv = str.tonumber(str.replace_all(v, "+", ""))
-        array<string> f = str.split(v, "~")
-        p.gen   := k == "gen" ? (na(nv) ? na : int(nv) * 1000) : p.gen
-        p.score := k == "score" ? (na(nv) ? na : math.max(-100.0, math.min(100.0, nv))) : p.score
-        p.src   := k == "src" ? v : p.src
-        p.ok    := p.ok or k == "gen" or k == "score"
-        int  ht    = k == "hl" ? newsTime(fld(f, 2), y, mo, dd) : na
-        bool hlNew = k == "hl" and (p.hl == "" or (not na(ht) and (na(p.hlT) or ht >= p.hlT)))
-        p.hl       := hlNew ? fld(f, 0) : p.hl
-        p.hlSrc    := hlNew ? fld(f, 1) : p.hlSrc
-        p.hlT      := hlNew ? ht : p.hlT
-        p.hlInterp := hlNew ? newsInt(fld(f, 3)) : p.hlInterp
-        int  et    = k == "ev" and f.size() >= 2 ? newsTime(fld(f, 0), y, mo, dd) : na
-        p.err      := k == "ev" and f.size() >= 2 and na(et) ? "event time not readable: " + fld(f, 0) : p.err
-        if not na(et)
-            p.evs.push(NewsEv.new(t = et, name = fld(f, 1), impact = f.size() > 2 ? str.upper(fld(f, 2)) : "M", actual = fld(f, 3), forecast = fld(f, 4), previous = fld(f, 5), interp = newsInt(fld(f, 6)), source = fld(f, 7)))
-        p.ok := p.ok or hlNew or not na(et)
-    if na(p.gen) and p.ok and not na(y)
-        p.gen      := timestamp("America/New_York", y, mo, dd, 9, 15)
-        p.genTyped := true
-    p
-
-// @function Interpretation text.
-// @param i +1 / 0 / -1 / na.
-// @returns Text.
-export interpText(int i) =>
-    string s = na(i) ? "interpretation n/a" : i > 0 ? "bullish for NQ" : i < 0 ? "bearish for NQ" : "neutral for NQ"
-    s
-
-// @function Daily bias label from a -100..+100 score.
-// @param x Score.
-// @returns Strong Bullish / Bullish / Neutral / Bearish / Strong Bearish.
-export dailyLabel(float x) =>
-    string s = na(x) ? "n/a" : x >= 50 ? "Strong Bullish" : x >= 20 ? "Bullish" : x <= -50 ? "Strong Bearish" : x <= -20 ? "Bearish" : "Neutral"
-    s
-
-// @type Opening-range breakout state for one side, reset every trading day.
-// @field dir +1 ORH breakout long · -1 ORL breakdown short.
-// @field state 0 waiting · 1 broken (counting closes beyond) · 2 accepted or too extended, waiting for a retest · 3 done today · -1 failed (back inside; can re-arm).
-// @field breakBar Bar of the breakout close.
-// @field nAcc Closes beyond the level since the break.
-// @field baseExt Extreme against the trade since the break (structural stop anchor).
-// @field dispBreak The breakout bar was a displacement candle.
-// @field breakBody Breakout bar body in session ATR.
-// @field touchBar First retest bar.
-// @field touchExt Extreme of the retest (stop anchor of a retest entry).
-// @field attempts Breakouts today.
-// @field rvolBrk RVOL of the breakout bar.
-// @field reason Why it ended.
-export type Orb
-    int    dir
-    int    state     = 0
-    int    breakBar
-    int    nAcc      = 0
-    float  baseExt
-    bool   dispBreak = false
-    float  breakBody
-    int    touchBar
-    float  touchExt
-    int    attempts  = 0
-    float  rvolBrk
-    string reason    = ""
-
-// @function Advances an ORB side by one confirmed bar (or a COPY by the live bar, for the board).
-// @param o Orb.
-// @param b Bar values.
-// @param lvl ORH (longs) or ORL (shorts); na before 09:45.
-// @param buf Close beyond the level by at least this (points).
-// @param tol Retest tolerance and "back inside" tolerance (points).
-// @param needCloses Closes beyond the level for acceptance (a strong breakout bar counts at once).
-// @param maxExtAtr No acceptance entry when the close is farther than x × session ATR from the level (wait for a retest instead).
-// @param expiry Bars after the break before the setup expires.
-// @param maxAttempts Breakouts allowed per day.
-// @param inWin Inside the ORB window.
-// @param rvol RVOL of this bar.
-// @param p V2Params.
-// @param allowEntry false while only observing.
-// @returns 0 nothing · 1 ACCEPT entry · 2 RETEST entry · -1 breakout failed.
-export orbStep(Orb o, V2Bar b, float lvl, float buf, float tol, int needCloses, float maxExtAtr, int expiry, int maxAttempts, bool inWin, float rvol, V2Params p, bool allowEntry) =>
-    int   ev = 0
-    int   d  = o.dir
-    float sA = b.sAtr
-    bool  ok     = not na(lvl) and not na(sA) and sA > 0
-    bool  beyond = ok and (d == 1 ? b.c > lvl + buf : b.c < lvl - buf)
-    bool  inside = ok and (d == 1 ? b.c < lvl - tol : b.c > lvl + tol)
-    bool  near   = ok and (d == 1 ? b.c - lvl : lvl - b.c) <= maxExtAtr * sA
-    float rng    = b.h - b.l
-    if ok and (o.state == 0 or o.state == -1) and inWin and beyond and o.attempts < maxAttempts
-        bool strong = math.abs(b.c - b.o) >= p.momBody * sA and rng > 0 and (d == 1 ? b.c >= b.h - 0.25 * rng : b.c <= b.l + 0.25 * rng)
-        bool acc    = needCloses <= 1 or strong
-        o.state     := acc and not near ? 2 : 1
-        o.breakBar  := b.bi
-        o.nAcc      := 1
-        o.baseExt   := d == 1 ? b.l : b.h
-        o.dispBreak := d == 1 ? b.dispUp : b.dispDn
-        o.breakBody := math.abs(b.c - b.o) / sA
-        o.rvolBrk   := rvol
-        o.touchBar  := na
-        o.touchExt  := na
-        o.attempts  += 1
-        o.reason    := ""
-        ev := acc and near and allowEntry ? 1 : 0
-    else if ok and (o.state == 1 or o.state == 2)
-        bool expired = b.bi - o.breakBar > expiry
-        o.baseExt := d == 1 ? math.min(o.baseExt, b.l) : math.max(o.baseExt, b.h)
-        o.state   := inside ? -1 : expired ? 3 : o.state
-        o.reason  := inside ? "Breakout failed: close back inside the opening range" : expired ? "No entry within " + str.tostring(expiry) + " bars of the breakout" : o.reason
-        ev := inside ? -1 : 0
-        if not inside and not expired
-            bool dirBar = d == 1 ? b.c > b.o : b.c < b.o
-            o.nAcc += o.state == 1 and beyond ? 1 : 0
-            bool accNow = o.state == 1 and o.nAcc >= needCloses and beyond and dirBar
-            ev := accNow and near and allowEntry ? 1 : 0
-            o.state := accNow and not near ? 2 : o.state
-            bool touch = ev == 0 and b.bi > o.breakBar and (d == 1 ? b.l <= lvl + tol : b.h >= lvl - tol)
-            o.touchBar := touch and na(o.touchBar) ? b.bi : o.touchBar
-            o.touchExt := not touch ? o.touchExt : na(o.touchExt) ? (d == 1 ? b.l : b.h) : d == 1 ? math.min(o.touchExt, b.l) : math.max(o.touchExt, b.h)
-            bool good = d == 1 ? b.c > b.o and b.c > lvl and b.c >= b.l + 0.5 * rng : b.c < b.o and b.c < lvl and b.c <= b.h - 0.5 * rng
-            ev := ev == 0 and not na(o.touchBar) and good and allowEntry ? 2 : ev
+// @function Advances a v4 setup by one CONFIRMED 1m bar.
+// @param s V4 setup.
+// @param z 5M HtfZones.
+// @param newBrk The 5M feed shows a break that was not there on the previous 1m bar (or, on the arming bar, one after the sweep).
+// @param o Bar open.
+// @param h Bar high.
+// @param l Bar low.
+// @param c Bar close.
+// @param bi Bar index.
+// @param sAtr Session ATR (1m).
+// @param runO Open of the latest 1m candle run against the setup (bearish run for longs): the CISD level.
+// @param p V4Params.
+// @returns 0 nothing · 1 CISD on this bar (the caller scores it and may signal) · 2 zone armed on this bar · -1 ended.
+export v4Step(V4 s, HtfZones z, bool newBrk, float o, float h, float l, float c, int bi, float sAtr, float runO, V4Params p) =>
+    int   d   = s.dir
+    float ext = s.sw.extreme
+    int   ev  = 0
+    bool  brk = newBrk and z.bCd * d > 0 and z.tc > s.sw.extremeTime and z.bDs >= p.dispMin and (s.rearms > 0 or s.state >= 3 or (z.bEx - ext) * d <= p.connAtr * z.atr)
+    if (c - ext) * d < 0
+        ev := v4End(s, "closed beyond the sweep extreme " + fmtPt(ext))
+    else
+        // A fresh 5M break while waiting for (or inside) the zone re-arms the chain on the newer leg.
+        if brk and s.state >= 3 and s.rearms < p.rearmMax
+            s.rearms += 1
+            s.id     := str.split(s.id, "-R").get(0) + "-R" + str.tostring(s.rearms)
+            s.state  := 2
+            s.devBar := na
+        if newBrk and z.bCd * d > 0 and not brk and s.state <= 2
+            s.why := "5M break " + fmtPt(z.bLv) + " not used: " + (z.bDs < p.dispMin ? "displacement " + fmtPt(z.bDs) + " < " + fmtPt(p.dispMin) + "×ATR" : "its leg did not start at the sweep")
+        if brk and s.state <= 2
+            s.state := 2
+            s.bTm   := z.bTm
+            s.bCd   := z.bCd
+            s.bLv   := z.bLv
+            s.bDs   := z.bDs
+            s.bBar  := bi
+            s.why   := "5M " + (math.abs(z.bCd) == 2 ? "MSS" : "BOS") + " " + fmtPt(z.bLv) + " · displacement " + fmtPt(z.bDs) + "×ATR"
+        if s.state == 1 and bi - s.bar0 > p.brkWin
+            ev := v4End(s, "no 5M MSS / BOS with displacement ≥ " + fmtPt(p.dispMin) + "×ATR from the sweep leg within " + str.tostring(p.brkWin) + " bars")
+        if s.state == 2
+            // The zone of the break leg: FVG, else IFVG, else OB, formed from the sweep on.
+            int   t0  = s.sw.extremeTime - z.ms
+            float fT  = d == 1 ? z.uFT : z.dFT
+            float fB  = d == 1 ? z.uFB : z.dFB
+            float iT  = d == 1 ? z.uIT : z.dIT
+            float iB  = d == 1 ? z.uIB : z.dIB
+            float oT  = d == 1 ? z.uOT : z.dOT
+            float oB  = d == 1 ? z.uOB : z.dOB
+            bool  okF = not na(fT) and (d == 1 ? z.uFTm : z.dFTm) >= t0
+            bool  okI = not na(iT) and (d == 1 ? z.uITm : z.dITm) >= t0
+            bool  okO = not na(oT) and (d == 1 ? z.uOTm : z.dOTm) >= t0 - z.ms
+            s.zName := okF ? "FVG" : okI ? "IFVG" : okO ? "OB" : ""
+            s.zT    := okF ? fT : okI ? iT : okO ? oT : na
+            s.zB    := okF ? fB : okI ? iB : okO ? oB : na
+            s.zQ    := okF ? (d == 1 ? z.uFQ : z.dFQ) : na
+            s.zTm   := okF ? (d == 1 ? z.uFTm : z.dFTm) : okI ? (d == 1 ? z.uITm : z.dITm) : (d == 1 ? z.uOTm : z.dOTm)
+            s.obOv  := (okF or okI) and okO and oB <= s.zT and oT >= s.zB
+            if s.zName != ""
+                s.state := 3
+                s.zBar  := bi
+                s.why   := "5M " + s.zName + " " + fmtPt(s.zB) + "–" + fmtPt(s.zT) + " armed · wait for the return"
+                ev      := 2
+            else if bi - s.bBar > p.zoneWait
+                ev := v4End(s, "the 5M break left no valid FVG / IFVG / OB within " + str.tostring(p.zoneWait) + " bars")
+        float near = d == 1 ? s.zT : s.zB
+        float far  = d == 1 ? s.zB : s.zT
+        if s.state == 3 and ((d == 1 ? l : h) - near) * d <= 0
+            s.state := 4
+            s.tBar  := bi
+            s.tExt  := d == 1 ? l : h
+            s.why   := "price returned into the 5M " + s.zName + " · wait for the 1M CISD"
+        if s.state == 4
+            s.tExt := d == 1 ? math.min(s.tExt, l) : math.max(s.tExt, h)
+        bool late = (s.state == 3 and bi - s.zBar > p.retWin) or (s.state == 4 and bi - s.tBar > p.cisdWin)
+        if s.state == 4 and (c - far) * d < 0
+            ev := v4End(s, "closed through the 5M " + s.zName + " (" + fmtPt(far) + "): zone failed")
+        else if s.state == 4 and bi > s.tBar and not na(runO) and (c - runO) * d > 0 and (c - o) * d >= p.cisdBody * sAtr
+            ev := 1
+        else if late and s.rearms < p.rearmMax
+            s.why    := "RE-ARMED " + str.tostring(s.rearms + 1) + "/" + str.tostring(p.rearmMax) + ": " + (s.state == 3 ? "no return" : "no CISD") + " in time · wait for a fresh 5M break"
+            s.rearms += 1
+            s.id     := str.split(s.id, "-R").get(0) + "-R" + str.tostring(s.rearms)
+            s.state  := 1
+            s.devBar := na
+            s.bar0   := bi
+        else if late
+            ev := v4End(s, s.state == 3 ? "no return into the zone within " + str.tostring(p.retWin) + " bars" : "no 1M CISD within " + str.tostring(p.cisdWin) + " bars of the touch")
     ev
 
-// @function What an ORB side still needs (board text).
-// @param o Orb.
-// @param lvl ORH / ORL (na before 09:45).
-// @param buf Breakout buffer (points).
-// @param tol Retest tolerance (points).
-// @param needCloses Closes needed for acceptance.
-// @param inWin Inside the ORB window.
-// @param closeNow Last close.
-// @param expiry Bars before expiry.
-// @param bi Current bar.
+// @function What the setup still needs (dashboard).
+// @param s V4 setup.
+// @param z 5M HtfZones.
 // @returns Text.
-export orbWhy(Orb o, float lvl, float buf, float tol, int needCloses, bool inWin, float closeNow, int expiry, int bi) =>
-    int    d    = o.dir
-    string nm   = d == 1 ? "ORH" : "ORL"
-    string left = na(o.breakBar) ? "" : " (" + str.tostring(math.max(0, expiry - (bi - o.breakBar))) + " bars left)"
-    string s    = na(lvl) ? "ORB: opening range not complete yet" : o.state == 3 ? "ORB done today" + (o.reason == "" ? "" : " · " + o.reason) : o.state <= 0 ? (not inWin ? "ORB: outside the ORB window" : "ORB: needs a close " + (d == 1 ? "above " : "below ") + fmtPt(d == 1 ? lvl + buf : lvl - buf) + " (" + (d == 1 ? "+" : "") + fmtPt(lvl + d * buf - closeNow) + " pt)" + (o.state == -1 ? " · last breakout failed" : "")) : o.state == 1 ? "ORB: " + nm + " broken ✓ · " + str.tostring(o.nAcc) + "/" + str.tostring(needCloses) + " closes beyond, or retest " + nm + " " + fmtPt(lvl) + " ±" + fmtPt(tol) + left : "ORB: accepted / extended → retest " + nm + " " + fmtPt(lvl) + " ±" + fmtPt(tol) + " with a " + (d == 1 ? "bullish" : "bearish") + " close" + (na(o.touchBar) ? "" : " · retesting") + left
-    s
+export v4Missing(V4 s, HtfZones z) =>
+    int d = s.dir
+    string lv = fmtPt(d == 1 ? z.sh : z.sl)
+    string m = s.state == 1 ? "5M MSS " + (d == 1 ? "↑ close > " : "↓ close < ") + lv + " with displacement, then a 5M zone, return, 1M CISD" : s.state == 2 ? "a 5M FVG / IFVG / OB from the break leg, return, 1M CISD" : s.state == 3 ? "return into the 5M " + s.zName + " " + fmtPt(s.zB) + "–" + fmtPt(s.zT) + ", then 1M CISD" : s.state == 4 ? "1M CISD: a close " + (d == 1 ? "above" : "below") + " the open of the last " + (d == 1 ? "bearish" : "bullish") + " run" : ""
+    m
 
-// @function ORB confidence score, 0..100. PRIORS, uncalibrated, NOT a win probability.
-// @param s Signal with its plan.
-// @param o Orb at the trigger.
-// @param orRangeAtr Opening range width in session ATR.
-// @param x V2Ctx.
-// @param p V2Params.
+// @function V4 score: weighted factors normalised to 0..100, then the ES points. Uncalibrated priors: NOT a win probability. Each event is counted once (the 5M break displacement and the 1M CISD body are separate candles; a 15M zone counts only if it formed before the sweep).
+// @param s V4 setup.
+// @param c30 30M bias class (+1 / 0 / -1).
+// @param c15 15M bias class.
+// @param poi15 Price is in a 15M zone of the setup direction formed before the sweep.
+// @param loc Entry location in the 15M range: +1 discount for longs (premium for shorts), 0 middle, -1 wrong side.
+// @param sessQ Session quality 0..1.
+// @param cisdB CISD body in session ATR (na before the CISD).
+// @param esPts ES points (+ confirms, - against).
+// @param esName ES text for the breakdown.
+// @param p V4Params.
 // @returns [score, breakdown]
-export scoreOrb(Sig s, Orb o, float orRangeAtr, V2Ctx x, V2Params p) =>
-    int  d  = s.dir
-    bool rt = s.tag == "RETEST"
-    int  rp = rt ? 6 : 0
-    int  dp = o.dispBreak ? 8 : nz(o.breakBody) >= 0.8 ? 5 : 0
-    int  rv = na(o.rvolBrk) ? 0 : o.rvolBrk >= 1.5 ? 8 : o.rvolBrk >= 1.0 ? 4 : o.rvolBrk < 0.7 ? -4 : 0
-    bool withVw = not na(x.vwap) and (d == 1 ? s.entry > x.vwap : s.entry < x.vwap)
-    int  vp = na(x.vwap) ? 0 : withVw ? 8 : -6
-    int  s5 = x.h5State == d ? 8 : x.h5State == -d ? -4 : 0
-    int  rg = x.regime == d ? 5 : x.regime == -d ? -3 : 0
-    int  wd = na(orRangeAtr) ? 0 : orRangeAtr <= 2.0 ? 4 : orRangeAtr >= 4.0 ? -4 : 0
-    string tx = addPts("Confidence (priors, not a probability)", rt ? "breakout, then a retest that held (required)" : "breakout accepted (required)", 20)
-    tx := addIf(tx, "retest entry (tighter stop)", rp)
-    tx := addIf(tx, o.dispBreak ? "displacement breakout candle" : "strong breakout bar", dp)
-    tx := addIf(tx, "breakout RVOL " + fmtPt(o.rvolBrk), rv)
-    tx := addIf(tx, withVw ? "entry on the VWAP side" : "entry on the wrong side of VWAP", vp)
-    tx := addIf(tx, s5 > 0 ? "5M structure agrees" : "5M structure against", s5)
-    tx := addIf(tx, rg > 0 ? "1M tape trending with the break" : "1M tape trending against", rg)
-    tx := addIf(tx, (wd > 0 ? "tight opening range (" : "wide opening range (") + fmtPt(orRangeAtr) + "×ATR)", wd)
-    [sc2, tx2] = ctxTail(20 + rp + dp + rv + vp + s5 + rg + wd, tx, s, x)
-    [math.max(0, math.min(100, sc2)), tx2]
+export v4Score(V4 s, int c30, int c15, bool poi15, int loc, float sessQ, float cisdB, int esPts, string esName, V4Params p) =>
+    int   d  = s.dir
+    int   k  = s.sw.kind
+    array<float> q = array.from(0.5 * (c30 * d + 1) / 2 + 0.5 * (poi15 ? 1.0 : (c15 * d + 1) / 2), math.min(1.0, (k >= 8 or k == 10 ? 1.0 : k >= 4 ? 0.85 : k == 3 ? 0.7 : k == 2 ? 0.5 : 0.3) + (s.sw.nPools > 1 ? 0.15 : 0.0)), s.sg == 2 ? 1.0 : 0.5, math.abs(s.bCd) == 2 ? 1.0 : 0.6, math.min(1.0, s.bDs / (2 * p.dispMin)), s.zName == "FVG" ? (s.zQ >= 2 * p.fvgAtr ? 1.0 : 0.7) : s.zName == "IFVG" ? 0.8 : s.zName == "OB" ? 0.6 : 0.0, s.obOv or s.zName == "OB" ? 1.0 : 0.0, na(cisdB) ? 0.0 : cisdB >= 2 * p.cisdBody ? 1.0 : 0.6, (loc + 1) / 2.0, sessQ)
+    array<string> nm = str.split("HTF,liquidity,sweep,MSS,displacement,zone,OB,CISD,location,session", ",")
+    float sum = 0.0
+    float tot = 0.0
+    string tx = ""
+    for i = 0 to 9
+        float wi = p.w.get(i)
+        sum += wi * q.get(i)
+        tot += wi
+        tx := tx + (i == 0 ? "" : " · ") + nm.get(i) + " " + str.tostring(wi * q.get(i), "0") + "/" + str.tostring(wi)
+    int sc = int(math.round(tot > 0 ? 100 * sum / tot : 0)) + esPts
+    [math.max(0, math.min(100, sc)), tx + (esName == "" ? "" : " · " + esName + " " + (esPts >= 0 ? "+" : "") + str.tostring(esPts))]
+
 
 // Library preview output (not used by importers).
 plot(close, "Library preview", display = display.none)
