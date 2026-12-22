@@ -2,7 +2,7 @@
 """Builds the paste-ready file from the sources.
 - pine/MNQ_Engine_SingleFile.pine    MNQ Map indicator with the library inlined (one paste)
 The library (pine/MNQCore.pine) and pine/MNQ_Engine.pine stay the source of truth.
-v5 (MNQ Map) is analysis only: there is no strategy build any more. The v4 / v3 / v1
+v5 / v6 (MNQ Map) are analysis only: there is no strategy build any more. The v4 / v3 / v1
 builds are kept in pine/archive/."""
 import re, pathlib
 root = pathlib.Path(__file__).resolve().parent.parent

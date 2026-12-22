@@ -1,164 +1,107 @@
-# MNQ Map v5: multi-session market structure & level mapping
+# MNQ Map v6: 1M · 5M · 15M · 1H as separate layers (FVG · IFVG · CISD first)
 
-**Analysis only.** v5 maps structure, liquidity, zones and session levels across 4H, 1H, 30M, 15M, 5M and 1M. It never says buy or sell. It makes no entries, stops or targets, sends no trade alerts and predicts nothing. The decisions are yours.
+**Analysis only.** It never says buy or sell. It makes no entries, stops or targets, sends no alerts and predicts nothing. The decisions are yours.
 
-It is **not compiled on TradingView yet**. Every static check I can run here passes (see the end of this file). Test it on Paper Trading first.
+It is **not compiled on TradingView yet**. Every static check I can run here passes (see section 6). Test it on Paper Trading first.
 
 Files:
 - `pine/MNQ_Engine_SingleFile.pine`: paste this one (library built in, any plan).
-- `pine/MNQCore.pine`: the library, version 8.
+- `pine/MNQCore.pine`: the library, version 8 (unchanged since v5).
 - `pine/MNQ_Engine.pine`: the same indicator, importing the library.
-- `pine/archive/MNQ_Engine_v4_SingleFile.pine` and `pine/archive/MNQ_Strategy_v4_SingleFile.pine`: v4 as it was, kept so you can go back.
-- `pine/archive/*_v3_*`, `*_v1_*`: older versions, unchanged.
+- `pine/archive/MNQ_Map_v5_SingleFile.pine`: v5 as it was. `pine/archive/*_v4_*`, `*_v3_*`, `*_v1_*`: older versions.
 
 ---
 
-## 1. What the old script was (inspection before the change)
+## 1. What was wrong with v5 (inspection before the change)
 
-v4 had three layers:
-
-| Layer | What it did | v5 |
+| Problem in v5 | Why it mattered | v6 |
 |---|---|---|
-| HTF bias (`htfEngine`, 30M / 15M) | Structure + EMA trend score per timeframe | **kept**, now on 4H and 1H (dashboard context) |
-| Zone feed (`zoneFeed`, 15M / 5M) | FVG, IFVG, OB, MSS / BOS with displacement, newest of each | **replaced** by `mapFeed` (more timeframes, S/D, CISD, formation points); lifecycle moved into the chart (all zones, not only the newest) |
-| Liquidity engine | Pools (1M / 5M swings, EQH / EQL, Asia, London, NY, OR, ON, PDH / PDL, PWH / PWL), sweep state machine, RVOL, session ATR | **kept**, the core of the map. Added 15M / 1H / 4H swing liquidity |
-| V4 chain | sweep → 5M MSS → 5M zone → return → 1M CISD, score, entry, stop, targets, alerts | **removed** (you asked for a map, not signals). The 5M link "sweep → MSS" stays as a drawn connection only |
-| ES intermarket | Score factor for entries | **removed** (it only fed the entry score) |
-| Strategy build | Backtest of the entries | **removed** (no entries to test). Archived |
-| Dashboard | BIAS · STRUCT · LIQ · ZONE · CISD · ES · SETUP · STATUS · TRADE | **replaced** by the 8-line map panel |
+| **Timeframes mixed on one map.** Liquidity of every timeframe and session sat in one shared pool list; EQH / EQL could merge a 1M swing with a 5M one; a 1M sweep was labelled with the pools of other timeframes ("PDH + 15M SH"); confluence boxes joined zones of 4H + 15M + liquidity into one box | You could not tell which timeframe a line belonged to | Each layer has its **own** liquidity list, zones, CISD and structure. Equal highs / lows merge only swings of the same layer. Confluence boxes removed |
+| Too many things on screen: 6 timeframes, zones, S/D, confluence, sweeps, markers, dealing range, developing boxes, 14 session levels | "I don't understand anything on my chart" | 4 layers, FVG / IFVG / CISD first; OB, MSS / BOS, extra session levels off by default |
+| Category colours (blue FVG, purple IFVG, orange OB, teal S/D) did not show direction | Direction had to be read from small arrows | Colour = direction: teal bullish, coral bearish. IFVG has its own amber, dashed border |
+| Zone lifecycle judged on 1m closes for every timeframe | A 1H FVG could flip to IFVG on one 1m close | A zone flips / dies only on a **close of its own timeframe** |
+| Swing liquidity: one swing per HTF and side | An older untaken 1H high vanished when a new one formed | Up to 8 active levels per layer and side, nearest `liqN` drawn |
+| Sweeps drawn with grade (✓ / ~) and RVOL | Extra noise; the grade is a prior, not a fact | Simpler: a level is **swept** (traded through, closed back inside within N bars) or **broken** (accepted beyond), then faded |
 
-Nothing that worked was swapped out silently: each removal is in the table, and v4 stays in `pine/archive/`.
+Removed, and why:
+- **4H, 30M**: you trade 1M / 5M / 15M / 1H. 4H trend score (htfEngine) and the 30M dealing range went with them.
+- **Supply / demand bases**: not in your method; OB covers the idea.
+- **Confluence boxes**: they merged timeframes, which is what you asked not to do, and "forced" confluence.
+- **Graded sweep labels, RVOL, session ATR, sweep → MSS links, 1M reaction labels**: they combined layers. Swept / broken status stays per level.
+- **Developing session boxes**: still there, off by default ("Ranges while they build").
 
-## 2. Architecture (v5)
+## 2. Architecture
 
 ```
-request.security (9 calls, all expr[1] + lookahead_on = last CLOSED bar)
-  htfEngine  4H, 1H            → bias class for the 4H / 1H rows
-  mapFeed    4H, 1H, 30M, 15M, 5M → structure, swings, FVG / OB / S/D slots, CISD
-  prevBarRange D, W            → PDH / PDL / PDC, PWH / PWL
-chart (1m) direct call
-  mapFeed(…, off = 0) on 1M    → 1M structure, CISD, 1M swings (1M zones optional)
-
-Confirmed-bar engine (barstate.isconfirmed only)
-  sessions  → Asia / London / NY / OR / ON ranges → pools + named levels
-  pools     → penetrations → sweep state machine → graded sweep labels
-  zone store→ lifecycle (mitigate / flip / invalidate / confirm / expire), then capture new slots
-  markers   → MSS / BOS per timeframe, CISD 15M (5M optional), sweep → 5M MSS link, 1M CISD reaction
-
-Last bar only (redrawn, nothing accumulates)
-  zones (nearest N passing the grade) · confluence (gold) · named levels · other liquidity
-  30M dealing range · developing Asia / London / OR boxes · dashboard
+Layers   0 = 1H · 1 = 15M · 2 = 5M · 3 = 1M (or the chart's own timeframe, e.g. 3M / 4H)
+Data     request.security(…, mapFeed(…)[1], lookahead_on) for 1H / 15M / 5M = last CLOSED bar only
+         When the chart IS that timeframe, the layer is computed on the chart (no request, no delay)
+         A layer below the chart timeframe is switched off (it cannot be built from bigger bars)
+         D / W prevBarRange → PDH / PDL / PDC / PWH / PWL           5 requests in total
+Engine   barstate.isconfirmed only
+         per layer k:  new swing high → BSL of k (EQH if within tolerance of a BSL of k)
+                       new swing low  → SSL of k (EQL …)
+                       new FVG / OB slot → zone of k
+                       new CISD → "k CISD ▲/▼" label + dashed line at its level
+                       new MSS / BOS (optional) → "k MSS ▲/▼"
+         liquidity:    active → swept / broken (chart bars) → faded → deleted after N bars
+         zones:        tapped (chart bars) · FVG → IFVG on a close of ITS timeframe beyond the far edge
+                       · IFVG / OB removed on a close of its timeframe through it · expiry by age
+Drawing  last bar only, everything redrawn (nothing accumulates):
+         per layer: nearest maxFvg FVGs, maxIfvg IFVGs, maxOb OBs per side, liqN BSL + liqN SSL
+         session / day levels (grey, own label column) · legend · dashboard
 ```
 
-## 3. Change log
+Mode **Show**:
+- *Selected timeframes* (default): the layers you tick, together. On a 1m chart all four; on a 5m chart 5M / 15M / 1H; on a 15m chart 15M / 1H.
+- *Chart timeframe only*: only the layer of the chart you are on. Click 5m, you see only 5M; click 1m, only 1M.
 
-Library `MNQCore` (version 7 → 8):
-- **New** `mapFeed(swLen, dispAtr, fvgAtr, cisdRun, cisdLook, off)`, 41 values per timeframe, and `type MapF`.
-- **New** private `mSide`: newest bullish / bearish FVG, order block and supply / demand base, each with formation points.
-- **New** pool kinds 11 = 15M swing, 12 = 1H swing, 13 = 4H swing (names `15M SH/SL`, `1H SH/SL`, `4H SH/SL`; rank between EQ and OR, between London and prior NY, between PDH/PDL and PWH/PWL).
-- `prevBarRange()` now also returns the close (PDC).
-- `sweepGrade()` takes plain thresholds instead of `V2Params`.
-- **Removed**: the v1 setup and execution code, the v2 entry engine (EARLY / CONFIRMED / CONTINUATION / ORB, scores, grades, signal tracking), the V4 chain and score, `zoneFeed` / `HtfZones` / `zoneHit`, the estimated order-flow module (bar-range delta), potential absorption, and the ES feed `imFeed`. None of it feeds a map, and the order-flow estimate was exactly what you asked not to invent from OHLCV.
+How you tell layers apart: every label starts with its timeframe (`5M BSL`, `15M FVG ▲`, `1M CISD ▼`), and liquidity lines have a style per layer: **1H thick solid · 15M solid · 5M dashed · 1M dotted**, higher layers less transparent. Liquidity labels of different layers sit in separate columns right of price, so they never stack. A level that exists on a higher layer at the same price is drawn once, on the higher layer.
 
-Indicator:
-- **Removed**: the entry engine, entry and DEVELOPING alerts, stop / target / size inputs, trade management, the ES factor, the v4 score, the strategy build and appendix, the "view-only" switch (the map works on any minute chart: the 1M layer and any layer below the chart switch off).
-- **New**: zone store across six timeframes, quality grade, confluence, MSS / BOS markers per timeframe, CISD labels, sweep → 5M MSS links, 1M CISD reactions, named session levels with taken status, developing session boxes, 30M dealing range, session timezone input, new dashboard (Full / Collapsed / Off).
-- **Kept as they were**: the pool engine, equal highs / lows, the sweep state machine and grade, RVOL, session ATR, session windows and OR window inputs, "My clock".
+## 3. Detection logic
 
-## 4. Detection logic
+All thresholds are inputs. ATR = ATR(14) of that layer's timeframe. Every value comes from closed candles of that timeframe.
 
-All thresholds are inputs. "ATR" is ATR(14) of the timeframe in question.
+**Swing / BSL / SSL.** Swing high = `ta.pivothigh(high, N, N)` on the layer (N = 5 on 1M, 3 on 5M / 15M / 1H). BSL = resting above a swing high, SSL = below a swing low. A new swing within `eqTicks` ticks or `eqAtr × ATR` of an active level of the same layer and side makes it EQH / EQL ×n. State: *active* → price trades through → *swept* if a chart bar closes back inside within `sweepBars` bars, else *broken*. Both stop extending and fade; they disappear after `keepSwept` bars.
 
-**Swings.** Pivot high / low with N bars each side (HTF default 3, 1M default 5). A swing exists only once N bars of its timeframe have closed after it.
+**FVG.** Three closed candles; the middle one has body ≥ `dispAtr × ATR` and ≥ 50 % of its range. Bullish: low of candle 3 > high of candle 1 by ≥ `fvgAtr × ATR`. Bearish mirrored. The box spans the gap and appears after candle 3 has closed.
 
-**MSS / BOS.** A close beyond the last confirmed, not yet broken swing. Against the current structure state = MSS (market structure shift), with it = BOS. Each swing can be broken once. Displacement of a break = the strongest body among the break bar and the 2 bars before it, in ATR. Markers: a dotted line from the broken swing to the break bar. By default only MSS, on 4H / 1H / 15M / 5M, and 1M only with displacement ≥ 1×ATR. Two timeframes breaking the same level at the same time share one label (`15M·5M MSS↑`).
+**IFVG.** A FVG whose own timeframe closes beyond its far edge (bullish FVG: close below its bottom). It becomes an IFVG of the opposite direction, starts from the inversion time, has an amber fill and a dashed border. A later close of that timeframe back through it removes it. Touches are shown as "retested".
 
-**Displacement candle.** Body ≥ 1.0 × ATR of the bar before and ≥ 50% of its own range.
+**Quality points (FVG / IFVG).** Displacement ≥ 1.5× / 2.2× the threshold +1 / +2 · body ≥ 75 % of range +1 · gap ≥ 2× the minimum +1 · the move took a swing first +1 · its timeframe broke structure the same way within 4 bars +1 · untouched +1 (−1 once price traded past the middle) · 1H +1. Medium ≥ 3, high ≥ 5. This ranks how cleanly a gap formed. It is not a probability.
 
-**FVG.** Three bars where bar 2 is a displacement candle and the gap (low of bar 3 above high of bar 1, or the mirror) is ≥ 0.3 × ATR.
+**CISD.** Bullish: there is a run of ≥ `cisdRun` bearish candles whose low is the `cisdLook`-bar low, and a candle of that timeframe closes above the **open of the first candle of that run**. Bearish mirrored. The label sits at that open, with a short dashed line at the level.
 
-**IFVG.** When a bar of the FVG's own timeframe closes beyond the far edge, the FVG flips into an IFVG of the other polarity (same price range, drawn from the flip). An IFVG closed through again is invalidated.
+**Order block.** The last opposite candle before a displacement move that left an FVG; structure must break the same way within 3 bars. Removed when its timeframe closes through it. Very faint fill, off by default.
 
-**Order block.** The last opposite candle before the displacement leg, kept only if that leg also broke structure within 3 bars. A close of its timeframe beyond the far edge invalidates it.
+**MSS / BOS** (off by default). A close of that timeframe beyond the last confirmed swing. MSS = against the current direction, BOS = with it. On 1M an MSS also needs displacement ≥ `mkDisp × ATR`.
 
-**Supply / demand.** The 2-candle base before the leg: demand = highest body top to lowest low, supply = highest high to lowest body bottom. Same promotion rule as the order block. A base that overlaps an order block of the same timeframe and side is shown as one zone, `OB+S/D`.
+**Session levels.** Asia, London, overnight, NY opening range (default 09:30–09:45 New York), PDH / PDL / PDC, PWH / PWL. They are not a timeframe layer, so they are drawn in neutral grey with their own label column, and they are "taken" once price trades through.
 
-**CISD.** A close beyond the open of the first candle of the latest run of opposite candles (≥ 2 candles), when that run made the 10-bar low (bullish CISD) or high (bearish). 15M CISD labels are on by default, 5M is optional. A 1M CISD inside a valid 5M-or-higher zone of the same side is labelled `1M CISD↑ in 15M FVG` ("reaction"). It is a fact about delivery, not an entry.
+## 4. Dashboard and legend
 
-**Liquidity.**
-- Pools are BSL above price (highs) and SSL below (lows): 1M / 5M swings, equal highs / lows (swings within max(2 ticks, 0.1×ATR) merge), Asia, London, NY, OR, ON, PDH / PDL, PWH / PWL, and the last 15M / 1H / 4H swing.
-- A pool traded through is removed (its liquidity is taken).
-- **Sweep** (1m chart): a penetration of at least max(1 tick, 0.05×ATR), then one of these outcomes:
-  - Valid: a close back inside within 3 bars, depth ≤ 1.75 × session ATR, and a rejection (wick ≥ 40% or a close in the favourable half) with RVOL ≥ 1.
-  - Failed breakout: the close back inside comes later.
-  - Breakout: no reclaim within 10 bars.
-- Graded strong / acceptable, by depth, reclaim speed and rejection. Only graded sweeps are labelled.
-- **Sweep → 5M MSS link**: a 5M break in the sweep's direction within 60 1m bars, whose leg starts within 0.5 × 5M ATR of the swept extreme.
-
-**Quality grade (points).**
-
-| Item | Points |
-|---|---|
-| Displacement ≥ 1.5× / 2.2× the threshold | +1 / +2 |
-| Displacement body ≥ 75% of its range | +1 |
-| Gap ≥ 2× the minimum FVG size | +1 |
-| The leg took a swing within the 4 bars before it (liquidity context) | +1 |
-| OB / S/D promoted by an MSS (not a BOS) | +1 |
-| Structure confirmed: OB / S/D always; FVG / IFVG if its timeframe breaks structure the same way within 4 bars | +1 |
-| Fresh (not touched yet) / traded past its midpoint | +1 / −1 |
-| 4H or 1H zone (swing significance) | +1 |
-| Inside a valid higher-timeframe zone of the same side (HTF confluence) | +1 |
-
-HIGH ≥ 6, MEDIUM ≥ 4, else LOW. HIGH and MEDIUM are shown, LOW only if you switch it on. The points are priors: they rank zones by how they formed. They are **not** a probability, and they were not fitted to any data.
-
-**Zone states on the chart.**
-
-| State | Drawing |
-|---|---|
-| Fresh | Solid border |
-| Mitigated (touched since it formed) | Dashed border, fainter |
-| Invalidated | Grey, dotted, ✗, removed after 60 bars |
-| Expired | Removed after 60 bars of its timeframe; per timeframe at most 6 zones are kept, the oldest go first |
-
-The nearest 14 zones to price are drawn. The text in the box reads `timeframe kind direction · grade`, plus `· Asia` when the zone formed during the Asia window (15M and lower).
-
-**Confluence (gold).** Drawn zones of different timeframes on the same side that overlap: the gold box is their common price range. A zone can also pair with a significant level within 0.25 × the zone's ATR (an untaken session or day level, EQH / EQL, or 15M / 1H / 4H swing liquidity). The text lists every contributor and the price range, for example `◆ 1H OB + 15M FVG + PDL ↑ · 21450.25–21462.00`. It shows where things line up, nothing more.
-
-**Sessions** (timezone input, default New York; DST handled by TradingView):
-- Asia, London and the OR show a dashed **developing** box during their window.
-- At the window's end the high and low are **frozen** as levels (Asia H / L, London H / L, ORH / ORL / OR mid), extended right, and the levels become liquidity pools.
-- ON H / L comes from 18:00–09:30. PDH / PDL / PDC and PWH / PWL come from the previous closed D / W bar.
-- A level traded through is kept, faded, with "·taken". With "Sessions of levels kept" above 1, earlier sessions stay faded without a label.
-- Labels closer than 0.5 × 1m ATR join into one label, so they do not overlap.
-
-**Dashboard** (bottom left; Full, Collapsed or Off):
+Bottom left, Full / Collapsed / Off:
 
 | Row | Shows |
 |---|---|
 | SESSION | Current session and time |
-| 4H | Bias class, last MSS / BOS, premium / discount in the 4H swing range |
-| 1H | Structure state, last break, location |
-| 15M | The 15M zone price is in, or the nearest above and below |
-| 5M | Structure, last break, displacement, last CISD |
-| LIQ ↑ / LIQ ↓ | Nearest significant liquidity with its distance |
-| OR | Forming / frozen, mid, price above / inside / below |
+| 1H / 15M / 5M / 1M | Per layer: structure (Bullish / Bearish), last CISD with time, number of active FVG / IFVG (and OB if on) |
+| BSL ▲ / SSL ▼ | Nearest active level above / below on the layers shown, with its layer and distance |
+| OR | Building / set, price above / inside / below |
 
-Collapsed keeps SESSION and LIQ ↑ / ↓. Tooltips give the details (for example every active 15M zone with its points and status).
+Collapsed keeps SESSION, BSL and SSL. The legend (top right) explains colours and line styles.
 
 ## 5. Limitations and repainting risks
 
-- **No repaint on closed bars.** HTF values are the last closed bar of that timeframe (`expr[1]` + `lookahead_on`), so history never changes. The engine runs on confirmed 1m bars only.
-- **Delays you should know about** (they are what makes it non-repainting):
-  - A swing appears N bars of its timeframe after the swing bar: 4H with N = 3 is 12 hours, 15M is 45 minutes, 1M with N = 5 is 5 minutes. MSS / BOS can only use confirmed swings.
-  - An HTF zone, break or CISD appears on the first 1m bar after that HTF bar has closed, and is processed when that 1m bar closes.
-  - A sweep is classified 1–10 bars after the penetration (the reclaim window).
-- **Live by design**: the developing Asia / London / OR boxes and the dashboard's OR "FORMING" range include the live bar. They are marked "developing" and are frozen at the window's end.
-- **Newest-zone feed**: each timeframe reports its newest FVG / OB / S/D per side per bar, so two FVGs completed on the same HTF bar cannot both be captured (rare). Zones that existed before the chart's first bars are not known.
-- **One swing pool per HTF and side**: a newer 15M / 1H / 4H swing replaces the previous one of the same timeframe, even if the older one is still untaken.
-- **Session levels** need chart bars that start and end exactly on the window (always true on 1m). On a higher chart a session it cannot build exactly is left out. A session that started before the chart's history is not used.
-- **No order flow.** Nothing estimates delta, absorption or footprint from OHLCV. RVOL (volume against the same minute in past sessions) is used only for the sweep class.
-- **Points are priors**, not a probability. There is no backtest because there are no entries. If you want to know whether, for example, HIGH 15M FVGs hold more often than MEDIUM ones, that has to be measured separately.
-- **Drawing limits**: TradingView keeps at most 500 lines and 500 labels. The oldest sweep labels are dropped automatically on a long history.
+- **No repaint on closed bars.** HTF values are the last *closed* bar (`expr[1]` + `lookahead_on`). This is the documented non-repainting pattern. `lookahead_off` without `[1]` would repaint the live HTF bar on realtime data, so it is not used. Decisions run on confirmed chart bars only.
+- **Delays** (the price of not repainting): a swing is known N bars of its timeframe after it (1M 5 min, 5M 15 min, 15M 45 min, 1H 3 h). An HTF FVG / CISD appears on the first chart bar after that HTF candle closed.
+- **Alignment across chart timeframes**: an HTF label sits at the open time of the HTF candle that produced it, on every chart. On a chart equal to the layer's timeframe the layer is computed directly, so it is the same as on 1m, only one HTF bar sooner.
+- **Newest slot per bar**: each layer reports its newest FVG / OB per side and bar, so two FVGs completed on the same bar cannot both be captured (rare). Zones and swings before the chart's first bar are unknown.
+- **Touches** (tapped / retested, swept / broken) are judged on chart bars, which is what you see. FVG → IFVG and removal are judged only on closes of the zone's own timeframe.
+- **Session levels** need chart bars that start and end on the window (always true on 1m).
+- **No order flow, no footprint.** Nothing estimates delta or absorption from OHLCV.
+- **No backtest**: there are no entries to test. Points are priors.
+- **Drawing limits**: at most 4 × (10 + 10 + 6 + 6) zone boxes and 200 CISD / structure marks; everything else is redrawn on the last bar. Well inside 500 lines / 500 labels / 200 boxes.
 
 ## 6. Checks run here (no TradingView compiler available)
 
@@ -167,16 +110,17 @@ Collapsed keeps SESSION and LIQ ↑ / ↓. Tooltips give the details (for exampl
 | Bracket / quote / indentation lint | 0 issues |
 | Undefined names | none (only hex colours flagged, as expected) |
 | Duplicate declarations (global, local) | 0 |
-| Use before declaration | only the 2 known false positives (`minPen`, `maxDepth` as library parameter names) |
-| Scopes | 254 of 550 |
-| Compiled tokens (model calibrated on v3.5 = 104,312) | about 54,000 of 100,256 (v3.6, which compiled, was about 96,500) |
-| `request.*` calls | 9 of 40 |
-| Words "buy", "sell", "long", "short", "entry" in labels or alerts | none, except "buy-side / sell-side liquidity" and "not an entry"; no alert() at all |
+| Use before declaration | 0 |
+| Scopes | 149 of 550 |
+| Compiled tokens (model calibrated on v3.5 = 104,312) | about 31,000 of 100,256 |
+| `request.*` calls | 5 of 40 |
+| "buy", "sell", "long", "short", "entry" in labels | none, except "buy-side / sell-side liquidity"; no alert() |
 
 ## 7. First test on Paper Trading
 
-1. Paste `pine/MNQ_Engine_SingleFile.pine` into a new Pine Editor script, save it as MNQ Map v5, add it to 1m MNQ1!. Remove v4 from the chart.
-2. Check the levels: PDH / PDL / PDC against the daily chart, the Asia high / low against 18:00–02:00 New York, ORH / ORL against 09:30–09:45 (`tools/or_check.py` does this from a CSV export).
-3. Check one 15M FVG by hand on a 15m chart: the three candles, the gap, and that the box appeared only after the third candle closed.
-4. Scroll back: drawings of closed bars must not move.
-5. If anything is too busy, switch off a timeframe (Timeframes & zones), raise MEDIUM / HIGH, or lower "Max zones drawn".
+1. Paste `pine/MNQ_Engine_SingleFile.pine` into a new Pine Editor script, save it, add it to 1m MNQ1!. Remove v5 from the chart.
+2. Click 5m, 15m, 1h: with *Selected timeframes* the 5M / 15M / 1H drawings stay in the same place; with *Chart timeframe only* each chart shows only its own layer.
+3. Check one 5M FVG by hand on a 5m chart: three candles, the gap, and the box appears only after the third candle closed.
+4. Check a CISD: find the run of opposite candles and its first open; the label must sit at that open, on the candle that closed beyond it.
+5. Scroll back: drawings of closed bars must not move.
+6. Too busy? Switch off 1M or 1H, set "Lines per timeframe" to 1, or quality to "High only".
